@@ -1,0 +1,17 @@
+[package]
+name = "toshi-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "OS command sandboxing with bubblewrap, Landlock, seccomp and macOS Seatbelt"
+readme = "README.md"
+keywords = ["sandbox", "bubblewrap", "landlock", "seccomp", "seatbelt"]
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

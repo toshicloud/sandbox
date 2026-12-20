@@ -1,0 +1,65 @@
+;; A test template: the clauses the renderer edits, word for word as the real template writes them, around a
+;; few fixed rules that name every parameter the real template's fixed rules name.
+;; Text placeholders, escaped by the renderer: {{LOG_TAG}}, {{MSG_*}}.
+(version 1)
+(deny default (with message "{{MSG_DEFAULT_DENIED}}"))
+; LogTag: {{LOG_TAG}}
+(allow process-exec*)
+(allow file-read-metadata)
+
+;; Reads
+(allow file-read*)
+;(deny file-read* (subpath (param "HOME")) (with message "{{MSG_READ_DENIED}}"))
+;(allow file-read* (subpath (param "READ_ALLOW_<n>")))
+;(deny file-read* (subpath (param "READ_DENY_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-read* (literal (param "READ_DENY_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-read* (regex (param "READ_DENY_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;(allow file-read* (regex (param "READ_EXCEPT_<n>")))
+
+;; Writes
+;(allow file-write* (subpath (param "BACKEND")))
+;(allow file-write* (subpath (param "WRITE_SCOPE_<n>")))
+;(allow file-write* (regex (param "TMPDIR_REGEX")))
+;(deny file-write* (subpath (param "WRITE_DENY_<n>")) (with message "{{MSG_WRITE_DENIED}}"))
+;(deny file-write* (regex (param "WRITE_DENY_<n>")) (with message "{{MSG_WRITE_DENIED}}"))
+;(deny file-write-unlink (regex (param "CRED_PIN_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write-unlink (literal (param "RENAME_GUARD_<n>")) (with message "{{MSG_WRITE_DENIED}}"))
+
+;; generated: the fixed rules
+(deny file-read* (subpath (string-append (param "HOME") "/.ssh")) (with message "{{MSG_READ_DENIED}}"))
+(deny file-read* (regex #"(^|/)\.env$") (with message "{{MSG_READ_DENIED}}"))
+(deny file-read* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_READ_DENIED}}"))
+(deny file-write* (subpath (string-append (param "GIT_DIR") "/hooks")) (with message "{{MSG_PROTECTED}}"))
+(deny file-write* (subpath (string-append (param "GIT_COMMON_DIR") "/hooks")) (with message "{{MSG_PROTECTED}}"))
+(deny file-write* (subpath (param "HOOKS_DIR")) (with message "{{MSG_PROTECTED}}"))
+(deny file-write* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_PROTECTED}}"))
+;(allow file-read* (subpath (param "WORKTREE_ROOT_<n>")))
+;(allow file-write* (subpath (param "WORKTREE_ROOT_<n>")))
+;; /generated
+;(allow file-write* (require-all (regex (param "TMPDIR_REGEX")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))
+;(allow file-write* (require-all (subpath (param "CACHE_ROOT")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))
+;; Disposable .git folders strictly inside a TMPDIR subdirectory (never at TMPDIR root);
+;; hooks stay refused everywhere (last match wins).
+;(allow file-write* (require-all (regex (param "TMPDIR_GIT_REGEX")) (require-not (regex (param "TMPDIR_ROOT_GIT_REGEX")))))
+;(deny file-write* (regex #"/\.git(/.*)?/hooks(/.*)?$") (with message "{{MSG_WRITE_DENIED}}"))
+
+;; Network
+(allow network-outbound (remote ip "*:*"))
+(deny network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(allow network-bind network-inbound (local ip "*:*"))
+;(allow network-outbound (remote ip (string-append "localhost:" (param "PROXY_PORT"))))
+;(allow network-bind network-inbound (local ip "localhost:*"))
+;(allow network-outbound (remote ip (string-append "localhost:" (param "ALLOW_PORT_<n>"))))
+;(allow network-outbound (remote unix-socket (path-literal (param "SSH_AGENT_SOCK"))))
+
+;; Devices
+(allow file-write-data (literal "/dev/null"))
+(deny file-read* (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_READ_DENIED}}"))
+(deny file-write-unlink (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_READ_DENIED}}"))
+(deny file-write* (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_WRITE_DENIED}}"))
+(deny file-ioctl (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_DEFAULT_DENIED}}"))
+(allow file-read* file-write* (literal "/dev/tty") (literal "/dev/ptmx"))
+(allow file-ioctl (literal "/dev/tty") (literal "/dev/ptmx"))
+;(allow file-read* file-write* (literal (param "SESSION_TTY")))
+;(allow file-ioctl (literal (param "SESSION_TTY")))

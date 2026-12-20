@@ -1,0 +1,21 @@
+[package]
+name = "toshi-sandbox-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Run commands under bubblewrap or macOS Seatbelt"
+readme = "README.md"
+keywords = ["sandbox", "bubblewrap", "landlock", "seccomp", "seatbelt"]
+include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[[bin]]
+name = "toshi-sandbox"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+toshi-sandbox = { path = "../toshi-sandbox", version = "0.1.0" }
+serde_json.workspace = true

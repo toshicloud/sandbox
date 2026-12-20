@@ -1,0 +1,197 @@
+;; Toshi Agent — macOS seatbelt profile template (SBPL)
+;; Rendered per session and run as sandbox-exec -p <profile> -D NAME=<value> ….
+;; Paths are SBPL parameters, never spliced into the text. The renderer passes
+;; every parameter, each a resolved path: HOME, GIT_DIR and GIT_COMMON_DIR
+;; (outside a git repository both name <backend>/.git), HOOKS_DIR (the
+;; repository's resolved core.hooksPath, GIT_COMMON_DIR/hooks when it is
+;; unset), TOSHI_AGENT_HOME (the node's data dir, moved or not), BACKEND, and one
+;; numbered parameter per session rule (READ_DENY_<n>, READ_ALLOW_<n>, WRITE_SCOPE_<n>,
+;; WRITE_DENY_<n>, READ_EXCEPT_<n>, CRED_PIN_<n>, RENAME_GUARD_<n>), TMPDIR_REGEX,
+;; TMPDIR_GIT_REGEX, TMPDIR_ROOT_GIT_REGEX, CACHE_ROOT, for proxied networking PROXY_PORT
+;; and ALLOW_PORT_<n>, with an ssh_agent binding SSH_AGENT_SOCK, the session agent's socket,
+;; and with a PTY SESSION_TTY, the session's own validated slave PTY path (/dev/ttys<n>).
+;; Text placeholders, escaped by the renderer:
+;; {{LOG_TAG}}, {{MSG_*}}. The deny lists (deny-lists.json) are not
+;; in this file: the renderer adds them as numbered rules in one pass.
+(version 1)
+(deny default (with message "{{MSG_DEFAULT_DENIED}}"))
+; LogTag: {{LOG_TAG}}
+
+;; ── Base process allowances ────────────────────────────────────────────────
+(allow process-exec*)
+(allow process-fork)
+;; Named sysctls only, and no process-info outside this sandbox: with a blanket
+;; sysctl-read a command reads another same-user process's environment through
+;; KERN_PROCARGS2, and only this pair together stops it. (deny default)
+;; doesn't cover process-info, so its deny is explicit.
+(allow sysctl-read
+  (sysctl-name "hw.activecpu") (sysctl-name "hw.busfrequency_compat") (sysctl-name "hw.byteorder")
+  (sysctl-name "hw.cacheconfig") (sysctl-name "hw.cachelinesize") (sysctl-name "hw.cachelinesize_compat")
+  (sysctl-name "hw.cpufamily") (sysctl-name "hw.cpufrequency") (sysctl-name "hw.cpufrequency_compat")
+  (sysctl-name "hw.cpusubtype") (sysctl-name "hw.cputype") (sysctl-name "hw.l1dcachesize_compat")
+  (sysctl-name "hw.l1icachesize_compat") (sysctl-name "hw.l2cachesize_compat") (sysctl-name "hw.l3cachesize_compat")
+  (sysctl-name "hw.logicalcpu") (sysctl-name "hw.logicalcpu_max") (sysctl-name "hw.machine") (sysctl-name "hw.memsize")
+  (sysctl-name "hw.model") (sysctl-name "hw.ncpu") (sysctl-name "hw.nperflevels") (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat")
+  (sysctl-name "hw.physicalcpu") (sysctl-name "hw.physicalcpu_max") (sysctl-name "hw.tbfrequency_compat")
+  (sysctl-name-prefix "hw.optional.") (sysctl-name-prefix "hw.perflevel")
+  (sysctl-name "kern.argmax") (sysctl-name "kern.boottime") (sysctl-name "kern.hostname") (sysctl-name "kern.iossupportversion")
+  (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.maxproc") (sysctl-name "kern.osproductversion")
+  (sysctl-name "kern.osrelease") (sysctl-name "kern.ostype") (sysctl-name "kern.osvariant_status")
+  (sysctl-name "kern.osversion") (sysctl-name "kern.secure_kernel") (sysctl-name "kern.usrstack64") (sysctl-name "kern.version") (sysctl-name "kern.willshutdown")
+  (sysctl-name "kern.sysv.semmns") (sysctl-name-prefix "kern.proc.pgrp.") (sysctl-name-prefix "kern.proc.pid.")
+  (sysctl-name "machdep.cpu.brand_string") (sysctl-name "security.mac.lockdown_mode_state")
+  (sysctl-name "sysctl.proc_cputype") (sysctl-name "sysctl.proc_translated") (sysctl-name-prefix "sysctl.name.") (sysctl-name-prefix "sysctl.oidfmt.")
+  (sysctl-name-prefix "net.routetable.") (sysctl-name "vm.loadavg"))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+;; Named mach services only, each one reviewed.
+;; trustd.agent serves every TLS stack's certificate checks. SecurityServer stays:
+;; Security.framework trust (native-tls, and rustls-native-certs reading roots
+;; through the keychain API) is denied without that lookup, while the system curl,
+;; Go net/http and a rustls with a roots file pass with neither service (checked
+;; against each TLS stack). SecurityServer also reaches keychain items, guarded
+;; only by each item's own access prompt: the Keychains deny below hides the files,
+;; not the items. securityd.xpc is dropped: no client Toshi Agent ships
+;; ever looks it up.
+(allow mach-lookup
+  (global-name "com.apple.audio.systemsoundserver")
+  (global-name "com.apple.distributed_notifications@Uv3")
+  (global-name "com.apple.FontObjectsServer")
+  (global-name "com.apple.fonts")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.PowerManagement.control")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.SecurityServer"))
+;; XPC service lookups, and the three routes that start something outside the
+;; sandbox: launchd tasks, LaunchServices opens and Apple Events to another app. (deny
+;; default) refuses these today; each is here so that no later allow can reopen it
+;; by accident.
+(deny mach-lookup (xpc-service-name-prefix ""))
+(deny job-creation)
+(deny lsopen)
+(deny appleevent-send)
+;; APFS clone and extent transfer between descriptors: no path rule sees them.
+(deny system-fcntl (fcntl-command 80 110))
+;; NVRAM holds machine identifiers and firmware settings; nothing a command does needs it.
+(deny nvram*)
+;; Named POSIX semaphores: Python's multiprocessing can't start without them.
+(allow ipc-posix-sem)
+;; same-sandbox: a command signals the children it started, never another process.
+(allow signal (target same-sandbox))
+(allow file-read-metadata)
+
+;; ── Reads ──────────────────────────────────────────────────────────────────
+(allow file-read*)
+;; sandbox.reads strict: no file under HOME but what the policy names. The base
+;; (allow file-read-metadata) stays in force, so a tool can still find a file. Above
+;; every read deny, and all file-read*: an exact operation beats file-read* whatever the
+;; order, so an allow of file-read-data would reopen each deny below.
+;(deny file-read* (subpath (param "HOME")) (with message "{{MSG_READ_DENIED}}"))
+;(allow file-read* (subpath (param "READ_ALLOW_<n>")))
+;; Scoped read denials from the session's Read(...) deny rules. One clause
+;; per rule; subpath for directories, literal for files, regex for patterns.
+;(deny file-read* (subpath (param "READ_DENY_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-read* (literal (param "READ_DENY_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-read* (regex (param "READ_DENY_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;; Exceptions to the credential patterns (.env.example), after every read deny.
+;(allow file-read* (regex (param "READ_EXCEPT_<n>")))
+
+;; ── Writes ─────────────────────────────────────────────────────────────────
+;; Writable roots = backend + granted Write(...) scopes + the session's TMPDIR.
+;(allow file-write* (subpath (param "BACKEND")))
+;(allow file-write* (subpath (param "WRITE_SCOPE_<n>")))
+;(allow file-write* (regex (param "TMPDIR_REGEX")))
+;; Scoped write denials.
+;(deny file-write* (subpath (param "WRITE_DENY_<n>")) (with message "{{MSG_WRITE_DENIED}}"))
+;(deny file-write* (regex (param "WRITE_DENY_<n>")) (with message "{{MSG_WRITE_DENIED}}"))
+;; A path rule follows the name, so renaming a folder above a denied path moves the
+;; path out from under it. One clause per folder between a writable root and a
+;; Read(...) or Write(...) deny, HOOKS_DIR, TOSHI_AGENT_HOME or HOME.
+;(deny file-write-unlink (literal (param "RENAME_GUARD_<n>")) (with message "{{MSG_WRITE_DENIED}}"))
+
+;; ── Credential and protected paths (deny-lists.json) ──────────────────
+;; After the read and write allowances, so these rules win (last match wins). The
+;; renderer writes the deny lists in this one pass, with the session's own denies: a
+;; path as a subpath, a pattern as a regex, one numbered parameter each. file-write*
+;; covers in-place writes, creates, renames and unlinks. A .git pattern also covers
+;; GIT_DIR and, in a worktree, GIT_COMMON_DIR; the hooks pattern also covers HOOKS_DIR.
+;(deny file-write-unlink (regex (param "CRED_PIN_<n>")) (with message "{{MSG_READ_DENIED}}"))
+;; The data dir is always hidden and protected, moved or not.
+(deny file-read* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_READ_DENIED}}"))
+(deny file-write-unlink (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_READ_DENIED}}"))
+(deny file-write* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_PROTECTED}}"))
+;; Managed worktrees under TOSHI_AGENT_HOME/worktree/<project>/<name> (never .trees or siblings):
+;; allowed strictly after TOSHI_AGENT_HOME denies, with all read/write/credential/git/hook denies
+;; re-applied immediately after (last match wins).
+;(allow file-read* (subpath (param "WORKTREE_ROOT_<n>")))
+;(allow file-write* (subpath (param "WORKTREE_ROOT_<n>")))
+;; A folder holding HEAD, objects and refs is a repository to git with no .git in its
+;; name, and its config runs commands for whoever runs git there. A tripwire, not a
+;; boundary.
+(deny file-write* (require-all (regex #"/HEAD$") (require-not (regex #"/\.git/(logs/.*|refs/.*|worktrees/.*|modules/.*)?HEAD$"))) (with message "{{MSG_WRITE_DENIED}}"))
+;; Surgical .git protection: normal git state inside a directory .git (index, objects,
+;; refs, logs) stays writable, while .git itself cannot be created, overwritten, unlinked
+;; or renamed (protecting linked-worktree/submodule regular-file .git pointers and blocking
+;; mv .git .git.bak bypasses), and GIT_DIR / GIT_COMMON_DIR cannot be unlinked or renamed.
+(deny file-write* (regex #"/\.git$") (with message "{{MSG_PROTECTED}}"))
+(deny file-write-unlink (literal (param "GIT_DIR")) (with message "{{MSG_PROTECTED}}"))
+(deny file-write-unlink (literal (param "GIT_COMMON_DIR")) (with message "{{MSG_PROTECTED}}"))
+;; uv marks its cache with an empty file named .git; a folder of that name stays refused.
+;(allow file-write* (require-all (regex (param "TMPDIR_REGEX")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))
+;(allow file-write* (require-all (subpath (param "CACHE_ROOT")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))
+;; Disposable .git folders strictly inside a TMPDIR subdirectory (never at TMPDIR root);
+;; hooks stay refused everywhere (last match wins).
+;(allow file-write* (require-all (regex (param "TMPDIR_GIT_REGEX")) (require-not (regex (param "TMPDIR_ROOT_GIT_REGEX")))))
+;(deny file-write* (regex #"/\.git(/.*)?/hooks(/.*)?$") (with message "{{MSG_WRITE_DENIED}}"))
+
+;; ── Network (sandbox.network_mode) ─────────────────────────────────────────
+;; full: direct IP egress; domain rules don't apply. IP plus one unix socket,
+;; the resolver's, since macOS resolves every host name through mDNSResponder;
+;; this machine's own addresses are closed (SBPL's localhost matches every
+;; local address) except the named ports below, and docker.sock and the user's
+;; SSH agent stay unreachable.
+(allow network-outbound (remote ip "*:*"))
+(deny network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(allow network-bind network-inbound (local ip "*:*"))
+;; proxied (comment out the four lines above, use the first line here): outbound only to the
+;; proxy port on localhost, so every outside connection goes through the
+;; egress proxy and no local daemon (docker.sock, the user's SSH agent, a
+;; database) is reachable; only the session agent's socket below is. No local port can be
+;; bound: the bind line below is rendered only with sandbox.allow_bind on.
+;; The session stays sandboxed, and since SBPL's localhost is every local address, that
+;; server is reachable from the network. Children receive HTTP_PROXY, HTTPS_PROXY,
+;; ALL_PROXY and GIT_SSH_COMMAND pointing at the loopback proxy.
+;(allow network-outbound (remote ip (string-append "localhost:" (param "PROXY_PORT"))))
+;(allow network-bind network-inbound (local ip "localhost:*"))
+;; sandbox.allow_ports: one rule per port, so a command connects to its own server; in full it
+;; is the one way back to a named port. Never localhost:* and never a (local ip) outbound rule
+;; is allowed here.
+;(allow network-outbound (remote ip (string-append "localhost:" (param "ALLOW_PORT_<n>"))))
+;; none: no network clause at all; deny default refuses every connection.
+;; ssh_agent binding, in every mode: the session's filtering SSH
+;; agent is the one unix socket a command may connect to.
+;(allow network-outbound (remote unix-socket (path-literal (param "SSH_AGENT_SOCK"))))
+
+;; ── Devices and terminals ──────────────────────────────────────────────────
+(allow file-write-data
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/tty")
+  (literal "/dev/dtracehelper"))
+(allow pseudo-tty)
+;; Deny peer PTYs (/dev/ttys*); only /dev/tty, /dev/ptmx, and (when launched with a PTY)
+;; this session's own validated slave PTY path (SESSION_TTY) are allowed.
+(deny file-read* (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_READ_DENIED}}"))
+(deny file-write-unlink (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_READ_DENIED}}"))
+(deny file-write* (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_WRITE_DENIED}}"))
+(deny file-ioctl (regex #"^/dev/ttys[0-9]+$") (with message "{{MSG_DEFAULT_DENIED}}"))
+(allow file-read* file-write* (literal "/dev/tty") (literal "/dev/ptmx"))
+(allow file-ioctl (literal "/dev/tty") (literal "/dev/ptmx"))
+;(allow file-read* file-write* (literal (param "SESSION_TTY")))
+;(allow file-ioctl (literal (param "SESSION_TTY")))
