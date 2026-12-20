@@ -1505,7 +1505,7 @@ fn a_walked_deny_reaches_every_match_in_the_roots_and_no_further() {
     assert!(
         m.hidden
             .iter()
-            .all(|c| c.folder == !c.path.ends_with(".env"))
+            .all(|c| c.folder != c.path.ends_with(".env"))
     );
     assert_eq!(m.roots, [t.path("p")]);
     assert_eq!(m.reads, None);
