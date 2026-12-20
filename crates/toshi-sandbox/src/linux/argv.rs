@@ -269,7 +269,7 @@ pub(crate) fn bwrap_args_with_status_fd(
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(
     not(test),
-    expect(
+    allow(
         dead_code,
         reason = "the spawn path passes its bindings here in a later step"
     )
@@ -312,7 +312,7 @@ pub(crate) fn bwrap_args_with_ephemeral(
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(
     not(test),
-    expect(
+    allow(
         dead_code,
         reason = "the spawn path passes its bindings here in a later step"
     )
