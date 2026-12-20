@@ -7,8 +7,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[forbid(unsafe_code)]
-mod glob;
 pub mod linux;
 #[forbid(unsafe_code)]
 pub mod macos;

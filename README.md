@@ -1,6 +1,6 @@
 # Toshi Sandbox
 
-[Library](crates/toshi-sandbox) and [CLI](crates/toshi-sandbox-cli) for running commands under OS restrictions.
+[Policy library](crates/toshi-sandbox-policy), [runtime library](crates/toshi-sandbox), and [CLI](crates/toshi-sandbox-cli) for running commands under OS restrictions.
 
 - **Linux:** non-setuid bubblewrap 0.8.0 or newer, user namespaces, Landlock
   and seccomp. Full networking needs `pasta`; proxied mode needs `socat`.
