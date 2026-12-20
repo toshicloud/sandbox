@@ -214,3 +214,84 @@ fn path_matches_exact(pattern: &str, path: &str) -> bool {
     let text: Vec<char> = path.chars().collect();
     glob_at(&compile(pattern, false, false), &text)
 }
+
+/// Whether `text` is a valid URI scheme prefix (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+#[must_use]
+pub fn is_scheme(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn path_root(path: &str) -> (&str, &str) {
+    if let Some(at) = path.find("://")
+        && is_scheme(&path[..at])
+    {
+        return path.split_at(at + 3);
+    }
+    match path.strip_prefix('/') {
+        Some(rest) => ("/", rest),
+        None => ("", path),
+    }
+}
+
+/// Fold `path` lexically: drops `.` and empty segments (`//`), resolves `..` without escaping a
+/// root (`/` or `<scheme>://`), and preserves a trailing `/`.
+#[must_use]
+pub fn fold_path(path: &str) -> String {
+    let (prefix, rest) = path_root(path);
+    let mut kept: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." if kept.last().is_some_and(|last| *last != "..") => {
+                kept.pop();
+            }
+            ".." if !prefix.is_empty() => {}
+            _ => kept.push(segment),
+        }
+    }
+    let mut folded = format!("{prefix}{}", kept.join("/"));
+    if path.ends_with('/') && !kept.is_empty() {
+        folded.push('/');
+    }
+    folded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fold_path, is_scheme, path_matches};
+
+    #[test]
+    fn path_matches_handles_literals_dirs_and_wildcards() {
+        assert!(path_matches("/a/b", "/a/b"));
+        assert!(!path_matches("/a/b", "/a/bc"));
+        assert!(path_matches("/a/**", "/a"));
+        assert!(path_matches("/a/**", "/a/b/c"));
+        assert!(!path_matches("/a/**", "/ab"));
+        assert!(path_matches("**/.env", ".env"));
+        assert!(path_matches("**/.env", "/w/proj/.env"));
+        assert!(!path_matches("**/.env", "/w/proj/.env.local"));
+        assert!(path_matches("**/.env.*", "/w/proj/.env.local"));
+        assert!(path_matches("**/secrets/**", "secrets"));
+        assert!(path_matches("**/secrets/**", "/a/secrets/k"));
+        assert!(!path_matches("**/secrets/**", "/a/mysecrets/k"));
+        assert!(path_matches("**/foo*", "/a/foobar"));
+        assert!(!path_matches("**/foo*", "/a/bar/baz"));
+        assert!(path_matches("**/*.key", "/a/id.key"));
+        assert!(path_matches("**/*.key/**", "/a/id.key/sub"));
+    }
+
+    #[test]
+    fn fold_path_normalizes_segments_and_preserves_roots() {
+        assert!(is_scheme("https"));
+        assert!(is_scheme("git+ssh"));
+        assert!(!is_scheme("1http"));
+        assert!(!is_scheme(""));
+        assert_eq!(fold_path("/a/./b/../c//d/"), "/a/c/d/");
+        assert_eq!(fold_path("/../../a"), "/a");
+        assert_eq!(fold_path("a/../.."), "..");
+        assert_eq!(fold_path("file://host/a/./b/../c"), "file://host/a/c");
+        assert_eq!(fold_path("file:///a/./b/../c"), "file://a/c");
+    }
+}

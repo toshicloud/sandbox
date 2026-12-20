@@ -1,0 +1,16 @@
+[package]
+name = "toshi-sandbox-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-OS sandbox path validation, glob matching, APFS folding, and environment hygiene"
+readme = "README.md"
+keywords = ["sandbox", "policy", "glob", "apfs", "env"]
+categories = ["config", "development-tools", "os"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[dependencies]
+sha2 = { workspace = true }

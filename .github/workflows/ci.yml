@@ -22,8 +22,8 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-      - run: cargo package --list -p toshi-sandbox
-      - run: cargo package --list -p toshi-sandbox-cli
+      - run: "! cargo tree -p toshi-sandbox-policy | grep -q '\blibc\b'"
+      - run: cargo package --workspace --list
 
   seatbelt:
     runs-on: macos-latest

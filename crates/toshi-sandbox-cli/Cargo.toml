@@ -17,5 +17,5 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-toshi-sandbox = { path = "../toshi-sandbox", version = "0.1.0" }
+toshi-sandbox = { path = "../toshi-sandbox", version = "0.2.0" }
 serde_json.workspace = true
