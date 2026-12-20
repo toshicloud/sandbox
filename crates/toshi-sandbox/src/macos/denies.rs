@@ -46,10 +46,10 @@ fn push(list: &mut Vec<String>, value: String) {
 
 /// The parsed deny lists as specs, or why they can't be: a `toshi_data` path group that is missing or empty.
 fn from_shared(lists: &PolicyRules) -> Result<Denies, String> {
-    if !lists
+    if lists
         .path_groups
         .get("toshi_data")
-        .is_some_and(|dirs| !dirs.is_empty())
+        .is_none_or(|dirs| dirs.is_empty())
     {
         return Err("path_groups.toshi_data is empty".to_string());
     }
