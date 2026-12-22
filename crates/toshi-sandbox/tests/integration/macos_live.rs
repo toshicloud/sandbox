@@ -829,6 +829,9 @@ fn a_session_reaches_only_its_own_temp_folder_under_a_root_that_holds_them_all()
 #[test]
 fn public_api_enforces_custom_rules_without_policy_pre_expansion_alternating_modes() {
     let s = Scratch::new();
+    for dir in ["h/custom-vault", "h/p/sub"] {
+        std::fs::create_dir_all(s.path(dir)).expect("test dir is made");
+    }
     s.write("h/custom-vault/token", "vault-token");
     s.write("h/p/custom.secret.live", "live-secret");
     s.write("h/p/custom.secret.example", "example-ok");
