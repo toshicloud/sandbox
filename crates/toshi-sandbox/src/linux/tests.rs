@@ -229,10 +229,11 @@ fn the_plan_hides_ssh_and_the_data_folder_and_freezes_every_hooks_folder() {
     let mut r = request(&p);
     r.git_common_dir = "/work/main/.git".to_string();
     r.hooks_dir = format!("{BACKEND}/ci/hooks");
-    let plan = Plan::of(&p, &r, &helper()).unwrap();
-    assert_eq!(plan.roots, [BACKEND]);
+    let empty = PolicyRules::empty();
+    let minimal = Plan::with_policy(&p, &r, &helper(), PolicyMode::Host(&empty)).unwrap();
+    assert_eq!(minimal.roots, [BACKEND]);
     assert_eq!(
-        plan.hidden,
+        minimal.hidden,
         [
             "**/.env",
             "/etc/shadow",
@@ -241,7 +242,7 @@ fn the_plan_hides_ssh_and_the_data_folder_and_freezes_every_hooks_folder() {
         ]
     );
     assert_eq!(
-        plan.frozen,
+        minimal.frozen,
         [
             "**/.mcp.json",
             "/work/repo/.git/hooks",
@@ -249,6 +250,43 @@ fn the_plan_hides_ssh_and_the_data_folder_and_freezes_every_hooks_folder() {
             "/work/repo/ci/hooks"
         ],
         "every .git is bound writable on itself, so none is frozen whole",
+    );
+    assert_eq!(minimal.git, ["/work/repo/.git", "/work/main/.git"]);
+    assert_eq!(minimal.strict, None);
+    assert_eq!(minimal.helper, helper());
+
+    // Legacy `Plan::of` runs in host mode with the bundled rules merged and deduplicated.
+    let plan = Plan::of(&p, &r, &helper()).unwrap();
+    assert_eq!(plan.roots, [BACKEND]);
+    assert_eq!(&plan.hidden[..2], ["**/.env", "/etc/shadow"]);
+    for expected in [
+        "/h/ada/.aws/**",
+        "/h/ada/.ssh",
+        "/h/ada/.local/share/toshi/agent",
+    ] {
+        assert!(plan.hidden.iter().any(|h| h == expected), "{expected}");
+    }
+    assert_eq!(
+        plan.hidden.iter().filter(|h| *h == "**/.env").count(),
+        1,
+        "already-present policy entries are not duplicated by bundled rules"
+    );
+    assert!(!plan.frozen.iter().any(|f| f == "**/.git"));
+    for expected in [
+        "**/.mcp.json",
+        "**/.git/config",
+        "/work/repo/.git/config",
+        "/work/main/.git/config",
+        "**/AGENTS.md",
+        "/work/repo/.git/hooks",
+        "/work/main/.git/hooks",
+        "/work/repo/ci/hooks",
+    ] {
+        assert!(plan.frozen.iter().any(|f| f == expected), "{expected}");
+    }
+    assert_eq!(
+        plan.frozen.iter().filter(|f| *f == "**/.mcp.json").count(),
+        1
     );
     assert_eq!(plan.git, ["/work/repo/.git", "/work/main/.git"]);
     assert_eq!(plan.strict, None);
@@ -399,9 +437,10 @@ fn a_tilde_spec_is_under_home_in_every_list_and_none_reaches_the_plan_as_written
     p.write_denies = strings(&["~/.gitconfig", "~/.config/git/"]);
     p.strict_reads = true;
     p.read_allows = strings(&["~/.rustup/**", "~"]);
-    let plan = plan(&p);
+    let empty = PolicyRules::empty();
+    let minimal = Plan::with_policy(&p, &request(&p), &helper(), PolicyMode::Host(&empty)).unwrap();
     assert_eq!(
-        plan.hidden,
+        minimal.hidden,
         [
             "/h/ada/.ssh/**",
             "/h/ada/.aws/**",
@@ -411,9 +450,9 @@ fn a_tilde_spec_is_under_home_in_every_list_and_none_reaches_the_plan_as_written
             "/h/ada/.local/share/toshi/agent"
         ]
     );
-    assert_eq!(plan.exceptions, ["/h/ada/.ssh/config"]);
+    assert_eq!(minimal.exceptions, ["/h/ada/.ssh/config"]);
     assert_eq!(
-        plan.frozen,
+        minimal.frozen,
         [
             "/h/ada/.gitconfig",
             "/h/ada/.config/git",
@@ -421,11 +460,34 @@ fn a_tilde_spec_is_under_home_in_every_list_and_none_reaches_the_plan_as_written
         ]
     );
     assert_eq!(
-        plan.strict,
+        minimal.strict,
         Some(Strict {
             home: HOME.to_string(),
             allows: strings(&["/h/ada/.rustup", "/h/ada"]),
         })
+    );
+    let plan = plan(&p);
+    for spec in plan
+        .hidden
+        .iter()
+        .chain(&plan.exceptions)
+        .chain(&plan.frozen)
+    {
+        assert!(!spec.starts_with('~'), "unexpanded tilde: {spec}");
+    }
+    assert_eq!(
+        plan.hidden
+            .iter()
+            .filter(|h| *h == "/h/ada/.aws/**")
+            .count(),
+        1
+    );
+    assert_eq!(
+        plan.frozen
+            .iter()
+            .filter(|f| *f == "/h/ada/.gitconfig")
+            .count(),
+        1
     );
     // The twins: a `~` that isn't the user's own home, or that climbs out of it, is refused.
     for spec in ["~eve/.ssh/**", "~.ssh", "~/../etc/**"] {
@@ -1185,6 +1247,25 @@ impl Tree {
     /// A plan for this tree: `p` its backend, HOME `h`.
     fn plan(&self, edit: impl FnOnce(&mut SandboxPolicy)) -> Plan {
         self.plan_in("p", edit)
+    }
+
+    /// A host-mode plan for this tree with explicit `rules`, `p` its backend, HOME `h`.
+    fn plan_with_rules(&self, rules: &PolicyRules, edit: impl FnOnce(&mut SandboxPolicy)) -> Plan {
+        let mut policy = policy("none");
+        policy.writable_roots = vec![self.path("p")];
+        policy.env.insert("HOME".to_string(), self.path("h"));
+        edit(&mut policy);
+        let request = PrepareInput {
+            policy: Some(policy.clone()),
+            backend_root: self.path("p"),
+            git_dir: self.path("p/.git"),
+            git_common_dir: self.path("p/.git"),
+            hooks_dir: self.path("p/.git/hooks"),
+            agent_home: self.path("a"),
+            ..Default::default()
+        };
+        Plan::with_policy(&policy, &request, &helper(), PolicyMode::Host(rules))
+            .expect("the tree's policy plans")
     }
 
     /// A plan for this tree with `backend` its backend and first writable root, HOME `h`.
@@ -2480,12 +2561,14 @@ fn a_nested_gits_hooks_are_frozen_after_its_bind_and_nothing_missing_is_made() {
     ]);
     for file in [
         "p/.git/config",
+        "p/.git/index",
         "p/sub/.git/config",
         "p/sub/.git/config.worktree",
     ] {
         t.write(file);
     }
-    let plan = t.plan(|_| {});
+    let empty = PolicyRules::empty();
+    let plan = t.plan_with_rules(&empty, |_| {});
     let m = Mounts::find(&plan);
     for frozen in ["p/.git/hooks", "p/sub/.git/hooks"] {
         assert!(
@@ -2496,15 +2579,36 @@ fn a_nested_gits_hooks_are_frozen_after_its_bind_and_nothing_missing_is_made() {
     }
     for writable in [
         "p/.git/config",
+        "p/.git/index",
         "p/sub/.git/config",
         "p/sub/.git/config.worktree",
     ] {
         assert!(
             !m.frozen.contains(&t.path(writable)),
-            "a .git's config stays writable but where write_denies names it: {writable} in {:?}",
+            "with empty rules a .git's config stays writable: {writable} in {:?}",
             m.frozen
         );
     }
+    // With bundled host rules, `.git/config` and `config.worktree` are frozen while `.git/index` stays writable.
+    let bundled_m = Mounts::find(&t.plan(|_| {}));
+    for frozen in [
+        "p/.git/hooks",
+        "p/.git/config",
+        "p/sub/.git/hooks",
+        "p/sub/.git/config",
+        "p/sub/.git/config.worktree",
+    ] {
+        assert!(
+            bundled_m.frozen.contains(&t.path(frozen)),
+            "bundled host rules freeze {frozen} in {:?}",
+            bundled_m.frozen
+        );
+    }
+    assert!(
+        !bundled_m.frozen.contains(&t.path("p/.git/index")),
+        "normal git state stays writable: {:?}",
+        bundled_m.frozen
+    );
     let mut once = m.frozen.clone();
     once.sort();
     once.dedup();
@@ -2641,7 +2745,8 @@ fn bwrap_covers_each_absent_frozen_path_after_the_frozen_ones_a_folder_with_a_re
 #[test]
 fn an_absent_frozen_path_whose_folder_is_in_a_root_is_listed_but_nothing_is_made() {
     let t = Tree::new(&["p/.git", "p/.github", "p/.cursor", "p/sub", "h", "a"]);
-    let plan = t.plan(|p| {
+    let empty = PolicyRules::empty();
+    let plan = t.plan_with_rules(&empty, |p| {
         p.write_denies = strings(&[
             "**/.toshi/**",
             "**/.toshi",
@@ -2708,7 +2813,8 @@ fn prepare_makes_empty_placeholders_and_removes_only_its_own_still_empty_ones() 
 
     let t = Tree::new(&["p/.git", "h", "a", "r"]);
     t.write("p/.cursor");
-    let plan = t.plan(|p| {
+    let empty = PolicyRules::empty();
+    let plan = t.plan_with_rules(&empty, |p| {
         p.write_denies = strings(&[
             "**/.toshi/**",
             "**/.claude/**",
@@ -2803,7 +2909,8 @@ fn a_placeholder_swapped_for_another_empty_file_or_folder_is_left_to_the_host() 
 #[test]
 fn overlapping_boxes_share_a_placeholder_and_the_last_to_exit_removes_it() {
     let t = Tree::new(&["p/.git", "h", "a", "r"]);
-    let plan = t.plan(|p| {
+    let empty = PolicyRules::empty();
+    let plan = t.plan_with_rules(&empty, |p| {
         p.write_denies = strings(&["**/.toshi/**", "**/.envrc"]);
     });
     let registry_dir = t.path("r");
@@ -2853,7 +2960,8 @@ fn overlapping_boxes_share_a_placeholder_and_the_last_to_exit_removes_it() {
 fn a_killed_box_s_recorded_placeholders_go_at_the_next_prepare_but_the_host_s_empty_ones_stay() {
     let t = Tree::new(&["p/.git", "p/.claude", "h", "a", "r"]);
     std::fs::write(t.path("p/.envrc"), "").unwrap();
-    let plan = t.plan(|p| {
+    let empty = PolicyRules::empty();
+    let plan = t.plan_with_rules(&empty, |p| {
         p.write_denies = strings(&["**/.toshi/**", "**/.mcp.json", "**/.claude/**", "**/.envrc"]);
     });
     let registry_dir = t.path("r");
@@ -2885,7 +2993,7 @@ fn a_killed_box_s_recorded_placeholders_go_at_the_next_prepare_but_the_host_s_em
     assert_eq!(registry(&t.path("r")).len(), 3);
 
     // The next spawn, under a policy that freezes none of them, removes each the registry records.
-    let (_, next) = Mounts::prepare_in(&t.plan(|_| {}), registry_dir);
+    let (_, next) = Mounts::prepare_in(&t.plan_with_rules(&empty, |_| {}), registry_dir);
     for path in &made[..2] {
         assert!(
             std::fs::symlink_metadata(path).is_err(),
@@ -3037,7 +3145,9 @@ fn a_non_git_root_gets_no_dot_git_placeholder_from_its_resolved_git_denies() {
     );
     let (m, held) = Mounts::prepare_in(&plan, std::path::Path::new(&t.path("r")));
     assert!(
-        !m.absent_frozen.iter().any(|c| c.path.starts_with(&dot_git)),
+        !m.absent_frozen
+            .iter()
+            .any(|c| c.path == dot_git || below(&c.path, &dot_git)),
         "{:?}",
         m.absent_frozen
     );
@@ -3736,7 +3846,14 @@ fn one_provider_alternates_modes_and_only_host_mode_protects_the_host_s_paths() 
         let plan = carried(provider.prepare_with_policy(&full, PolicyMode::Host(rules)));
         assert!(plan.host_mode);
         assert_eq!(plan, carried(provider.prepare(&full)));
-        assert_eq!(plan.hidden, ["**/.env", &t.path("h/.ssh"), &t.path("a")]);
+        assert!(plan.hidden.contains(&"**/.env".to_string()));
+        assert!(plan.hidden.contains(&t.path("h/.aws/**")));
+        assert!(plan.hidden.contains(&t.path("h/.ssh")));
+        assert!(plan.hidden.contains(&t.path("a")));
+        assert_eq!(plan.hidden.iter().filter(|h| *h == "**/.env").count(), 1);
+        assert!(plan.exceptions.contains(&"**/.env.example".to_string()));
+        assert!(plan.frozen.contains(&"**/AGENTS.md".to_string()));
+        assert!(plan.frozen.contains(&"**/.git/config".to_string()));
         assert_eq!(plan.git, [t.path("p/.git")]);
         assert_eq!(plan.cache_root, Some(t.path("cache")));
         let m = Mounts::find(&plan);
@@ -3744,6 +3861,10 @@ fn one_provider_alternates_modes_and_only_host_mode_protects_the_host_s_paths() 
         assert!(
             m.absent_frozen
                 .contains(&absent(&t.path("p/.git/hooks"), true))
+        );
+        assert!(
+            m.absent_frozen
+                .contains(&absent(&t.path("p/AGENTS.md"), false))
         );
         let error = provider
             .prepare_with_policy(&bare, PolicyMode::Host(rules))
@@ -3756,6 +3877,135 @@ fn one_provider_alternates_modes_and_only_host_mode_protects_the_host_s_paths() 
         serde_json::from_str(&carried(provider.prepare(&full)).word()).expect("JSON");
     word.as_object_mut().unwrap().remove("host_mode");
     assert!(Plan::parse(&word.to_string()).unwrap().host_mode);
+}
+
+#[test]
+fn host_mode_enforces_custom_rules_with_dedup_legacy_prepare_and_operator_provenance() {
+    let t = Tree::new(&["p/.git", "p/sub", "h/.ssh", "h/custom-vault", "a"]);
+    for file in [
+        "h/custom-vault/token",
+        "p/custom.secret.live",
+        "p/custom.secret.example",
+        "p/custom.lock",
+        "p/CUSTOM_GUIDE.md",
+        "p/sub/CUSTOM_GUIDE.md",
+        "p/.git/custom-meta",
+    ] {
+        t.write(file);
+    }
+    let custom = PolicyRules::parse(
+        r#"{
+            "version": 1,
+            "path_groups": { "toshi_data": ["~/.local/share/toshi/agent/**"] },
+            "credential_paths": ["~/custom-vault/**", "**/custom.secret.*"],
+            "credential_path_exceptions": ["**/custom.secret.example"],
+            "strict_read_exceptions": [],
+            "protected_paths": ["**/.git", "**/.git/custom-meta", "**/custom.lock", "**/custom.absent"],
+            "instruction_paths": ["**/CUSTOM_GUIDE.md"]
+        }"#,
+    )
+    .expect("custom rules parse");
+
+    let mut p = policy("none");
+    p.writable_roots = vec![t.path("p")];
+    p.env.insert("HOME".to_string(), t.path("h"));
+    let req = PrepareInput {
+        policy: Some(p.clone()),
+        backend_root: t.path("p"),
+        git_dir: t.path("p/.git"),
+        git_common_dir: t.path("p/.git"),
+        hooks_dir: t.path("p/.git/hooks"),
+        agent_home: t.path("a"),
+        ..Default::default()
+    };
+    let provider = Bwrap::new().with_helper(helper());
+
+    // Alternate Host(&custom) and PolicyOnly on one immutable provider with empty SandboxPolicy lists.
+    for _ in 0..2 {
+        let host_plan = carried(provider.prepare_with_policy(&req, PolicyMode::Host(&custom)));
+        let legacy_plan = carried(provider.clone().with_rules(custom.clone()).prepare(&req));
+        assert_eq!(host_plan, legacy_plan);
+        let m = Mounts::find(&host_plan);
+        assert!(paths(&m.hidden).contains(&t.path("h/custom-vault")));
+        assert!(paths(&m.hidden).contains(&t.path("p/custom.secret.live")));
+        assert!(!paths(&m.hidden).contains(&t.path("p/custom.secret.example")));
+        assert!(m.frozen.contains(&t.path("p/custom.lock")));
+        assert!(m.frozen.contains(&t.path("p/CUSTOM_GUIDE.md")));
+        assert!(m.frozen.contains(&t.path("p/sub/CUSTOM_GUIDE.md")));
+        assert!(m.frozen.contains(&t.path("p/.git/custom-meta")));
+        assert!(
+            m.absent_frozen
+                .contains(&absent(&t.path("p/custom.absent"), false))
+        );
+        assert!(m.git == [t.path("p/.git")]);
+
+        let open_plan = carried(provider.prepare_with_policy(&req, PolicyMode::PolicyOnly));
+        let open_m = Mounts::find(&open_plan);
+        assert!(open_m.hidden.is_empty());
+        assert!(open_m.frozen.is_empty());
+        assert!(open_m.absent_frozen.is_empty());
+        assert!(open_m.git.is_empty());
+    }
+
+    // Already-expanded SandboxPolicy inputs deduplicate cleanly with Host(&custom).
+    let mut pre_expanded = p.clone();
+    pre_expanded.read_denies = custom.credential_paths.clone();
+    pre_expanded.read_exceptions = custom.credential_path_exceptions.clone();
+    pre_expanded.write_denies = custom.protected_paths.clone();
+    pre_expanded.write_denies.push(t.path("p/.git/custom-meta"));
+    pre_expanded
+        .write_denies
+        .extend_from_slice(&custom.instruction_paths);
+    let expanded_req = PrepareInput {
+        policy: Some(pre_expanded),
+        ..req.clone()
+    };
+    let expanded_plan =
+        carried(provider.prepare_with_policy(&expanded_req, PolicyMode::Host(&custom)));
+    for list in [
+        &expanded_plan.hidden,
+        &expanded_plan.exceptions,
+        &expanded_plan.frozen,
+    ] {
+        let mut unique = list.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), list.len(), "no duplicates in {list:?}");
+    }
+
+    // Operator denies override rules exceptions and write_exceptions.
+    let mut op_policy = p.clone();
+    op_policy.write_exceptions = vec![t.path("p/CUSTOM_GUIDE.md")];
+    let allowed_req = PrepareInput {
+        policy: Some(op_policy.clone()),
+        ..req.clone()
+    };
+    let allowed_m = Mounts::find(&carried(
+        provider.prepare_with_policy(&allowed_req, PolicyMode::Host(&custom)),
+    ));
+    assert!(!allowed_m.frozen.contains(&t.path("p/CUSTOM_GUIDE.md")));
+    assert!(allowed_m.frozen.contains(&t.path("p/sub/CUSTOM_GUIDE.md")));
+    assert!(!paths(&allowed_m.hidden).contains(&t.path("p/custom.secret.example")));
+
+    op_policy.operator_read_denies = strings(&["**/custom.secret.example"]);
+    op_policy.operator_write_denies = strings(&["**/CUSTOM_GUIDE.md"]);
+    let op_req = PrepareInput {
+        policy: Some(op_policy),
+        ..req.clone()
+    };
+    let op_m = Mounts::find(&carried(
+        provider.prepare_with_policy(&op_req, PolicyMode::Host(&custom)),
+    ));
+    assert!(paths(&op_m.hidden).contains(&t.path("p/custom.secret.example")));
+    assert!(op_m.frozen.contains(&t.path("p/CUSTOM_GUIDE.md")));
+
+    // Malformed custom PolicyRules fail closed with InvalidArgument.
+    let mut bad_rules = PolicyRules::empty();
+    bad_rules.credential_paths.push("relative/bad".to_string());
+    invalid(
+        provider.prepare_with_policy(&req, PolicyMode::Host(&bad_rules)),
+        "rules.credential_paths",
+    );
 }
 
 #[test]
@@ -4153,8 +4403,23 @@ fn a_deny_aimed_inside_a_git_folder_is_found_where_git_keeps_things_inert() {
             }));
             assert!(
                 paths(&m.hidden).contains(&t.path("p/.git/objects/ab/secret"))
-                    && m.frozen.contains(&t.path("p/.git/info/exclude")),
+                    && m.frozen.iter().any(|f| {
+                        let exclude = t.path("p/.git/info/exclude");
+                        f == &exclude || below(&exclude, f)
+                    }),
                 "{preset}, operator {operator}: {m:?}"
+            );
+        }
+        // With empty host rules, `**/info/exclude` itself is matched rather than subsumed by `**/.git/info/**`.
+        if preset == "host" {
+            let m = Mounts::find(&t.plan_with_rules(&PolicyRules::empty(), |p| {
+                p.read_denies = strings(&[object]);
+                p.write_denies = strings(&[info]);
+            }));
+            assert!(
+                paths(&m.hidden).contains(&t.path("p/.git/objects/ab/secret"))
+                    && m.frozen.contains(&t.path("p/.git/info/exclude")),
+                "empty host rules: {m:?}"
             );
         }
         // A pattern that names nothing of git's skips them in host mode alone.
@@ -4383,7 +4648,10 @@ fn a_mount_over_the_masked_parent_goes_down_before_it_or_replaces_it() {
     assert_eq!(m.session_tmp_parent, None);
     let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
     at(&argv, &["--perms", "000", "--tmpfs", &broad]);
-    assert!(!argv.iter().any(|word| word == "--remount-ro"), "{argv:?}");
+    assert!(
+        !argv.windows(2).any(|w| w == ["--remount-ro", &parent]),
+        "{argv:?}"
+    );
 
     // Inside the agent's own home, the parent is made in the home's tmpfs and sealed before it.
     let t = Tree::new(&["h", "a/worktree/r/wt1", "a/tmp/s/own", "a/tmp/s/sib"]);

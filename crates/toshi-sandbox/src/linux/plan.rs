@@ -238,7 +238,7 @@ impl Plan {
             &policy.operator_read_denies,
             &home,
         )?;
-        let exceptions = specs("policy.read_exceptions", &policy.read_exceptions, &home)?;
+        let mut exceptions = specs("policy.read_exceptions", &policy.read_exceptions, &home)?;
         let mut frozen = specs("policy.write_denies", &policy.write_denies, &home)?;
         let operator_frozen = specs(
             "policy.operator_write_denies",
@@ -268,6 +268,14 @@ impl Plan {
                     check_home = default_home;
                 }
             }
+            merge_host_rules(
+                rules,
+                paths,
+                &home,
+                &mut hidden,
+                &mut exceptions,
+                &mut frozen,
+            )?;
             push(&mut hidden, join(&home, ".ssh"));
             // `**/.git` as the policy engine resolved it too: a frozen `.git` missing in a non-git root would get a
             // placeholder file on the host, which every git lookup there then reads as a bogus gitdir. An operator's
@@ -577,8 +585,8 @@ fn plan_write_exceptions(
         let expanded_instructions: Vec<String> = lists
             .instruction_paths
             .iter()
-            .map(|p| expand_home_spec(p, home))
-            .collect();
+            .map(|p| path_spec("rules.instruction_paths", p, home))
+            .collect::<Result<_, _>>()?;
         let mut patterns = lists.protected_paths.clone();
         patterns.extend(lists.credential_paths.iter().cloned());
         patterns.extend(denies.iter().copied().flatten().cloned());
@@ -623,13 +631,54 @@ fn plan_write_exceptions(
     Ok(out)
 }
 
-fn expand_home_spec(spec: &str, home: &str) -> String {
-    match spec.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            format!("{}{rest}", home.trim_end_matches('/'))
-        }
-        _ => spec.to_string(),
+/// Merge `rules`'s credential, exception, protected, and instruction lists into the plan's
+/// host-mode lists, validating every pattern and deduplicating against entries already expanded by
+/// the caller. Bare `**/.git` is omitted from blanket write denies (surgical subpaths and
+/// `plan.git` decide unless an operator denied it), and fixed `**/.git/` subpaths also cover
+/// `git_dir`, `git_common_dir`, and `hooks_dir` to match macOS Seatbelt.
+fn merge_host_rules(
+    rules: &PolicyRules,
+    paths: &HostPaths,
+    home: &str,
+    hidden: &mut Vec<String>,
+    exceptions: &mut Vec<String>,
+    frozen: &mut Vec<String>,
+) -> Result<(), SandboxError> {
+    for spec in &rules.credential_paths {
+        push(hidden, path_spec("rules.credential_paths", spec, home)?);
     }
+    for spec in &rules.credential_path_exceptions {
+        push(
+            exceptions,
+            path_spec("rules.credential_path_exceptions", spec, home)?,
+        );
+    }
+    for spec in &rules.protected_paths {
+        let expanded = path_spec("rules.protected_paths", spec, home)?;
+        if expanded == GIT {
+            continue;
+        }
+        if let Some(rest) = expanded.strip_prefix("**/.git/") {
+            let fixed = |part: &&str| !part.trim_end_matches("/**").contains(['*', '?']);
+            let direct = Some(rest).filter(fixed);
+            let nested = rest.strip_prefix("**/").filter(fixed);
+            if let Some(rest) = direct.or(nested) {
+                push(frozen, join(&paths.git_dir, rest));
+                push(frozen, join(&paths.git_common_dir, rest));
+            }
+            if expanded == "**/.git/hooks/**" {
+                push(
+                    frozen,
+                    format!("{}/**", paths.hooks_dir.trim_end_matches('/')),
+                );
+            }
+        }
+        push(frozen, expanded);
+    }
+    for spec in &rules.instruction_paths {
+        push(frozen, path_spec("rules.instruction_paths", spec, home)?);
+    }
+    Ok(())
 }
 
 /// An exact absolute path for `policy.write_exceptions`: rejects globs (`*`, `?`, `[`, `{`), `**/`, and `/`.

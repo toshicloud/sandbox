@@ -143,26 +143,12 @@ fn run(mut args: &[OsString]) -> Result<i32, String> {
     }
     let backend = policy.writable_roots[0].clone();
     let rules = PolicyRules::bundled()?;
-    // Kept apart from the bundled lists added below, so no bundled exception reopens an explicit denial.
+    // Kept apart from the bundled lists enforced by `PolicyMode::Host(rules)`, so no bundled
+    // exception or carve-out reopens an explicit CLI denial.
     policy.operator_read_denies.clone_from(&policy.read_denies);
     policy
         .operator_write_denies
         .clone_from(&policy.write_denies);
-    #[cfg(target_os = "linux")]
-    {
-        policy
-            .read_denies
-            .extend_from_slice(&rules.credential_paths);
-        policy
-            .read_exceptions
-            .clone_from(&rules.credential_path_exceptions);
-        policy
-            .write_denies
-            .extend_from_slice(&rules.protected_paths);
-        policy
-            .write_denies
-            .extend_from_slice(&rules.instruction_paths);
-    }
     let request = PrepareInput {
         policy: Some(policy),
         git_dir: format!("{backend}/.git"),

@@ -544,19 +544,41 @@ fn a_command_writes_inside_the_backend_and_nowhere_else() {
     assert_eq!(s.read("h/p/vendor/lock").as_deref(), Some("locked\n"));
     assert!(s.read("h/p/.git/hooks/pre-commit").is_none());
 
-    // Twin: outside the box each write goes through, and the git folder's own files stay writable inside it.
+    // Twin: outside the box each write goes through. Under bundled Host rules `.git/config` is protected
+    // while normal git state (`.git/index`) stays writable; under empty host rules `.git/config` is writable.
     allowed(
         &sh(&[], &s, r#"echo x > "$1""#, &[&s.path("o/escape.txt")]),
         "a write outside the box",
     );
-    allowed(
+    refused(
         &sh(
             &argv,
             &s,
             r#"echo x >> "$1""#,
             &[&s.path("h/p/.git/config")],
         ),
-        "a write to .git/config",
+        "bundled host rules protect .git/config",
+        "Read-only file system",
+    );
+    allowed(
+        &sh(&argv, &s, r#"echo x > "$1""#, &[&s.path("h/p/.git/index")]),
+        "normal git state stays writable",
+    );
+    let empty_rules = PolicyRules::empty();
+    let empty_req: PrepareInput =
+        serde_json::from_value(request(&s, json!({ "writeDenies": ["**/vendor/**"] }))).unwrap();
+    let empty_argv = bwrap()
+        .prepare_with_policy(&empty_req, PolicyMode::Host(&empty_rules))
+        .expect("empty host rules prepare")
+        .argv_prefix;
+    allowed(
+        &sh(
+            &empty_argv,
+            &s,
+            r#"echo x >> "$1""#,
+            &[&s.path("h/p/.git/config")],
+        ),
+        "a write to .git/config with empty host rules",
     );
 }
 
@@ -2858,6 +2880,143 @@ fn one_provider_alternates_policy_only_and_host_boxes() {
     }
 }
 
+/// Direct `Bwrap` callers passing custom `PolicyRules` with empty `SandboxPolicy` lists get full
+/// credential, exception, protected, and instruction enforcement in `Host(&rules)` (and legacy
+/// `with_rules().prepare()`), alternating cleanly with `PolicyOnly` on the same immutable provider.
+#[test]
+fn public_api_enforces_custom_rules_without_policy_pre_expansion_alternating_modes() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    s.write("h/custom-vault/token", "vault-token\n");
+    s.write("h/p/custom.secret.live", "live-secret\n");
+    s.write("h/p/custom.secret.example", "example-ok\n");
+    s.write("h/p/custom.lock", "locked\n");
+    s.write("h/p/CUSTOM_GUIDE.md", "guide\n");
+    s.write("h/p/sub/CUSTOM_GUIDE.md", "nested-guide\n");
+    let custom = PolicyRules::parse(
+        r#"{
+            "version": 1,
+            "path_groups": { "toshi_data": ["~/.local/share/toshi/agent/**"] },
+            "credential_paths": ["~/custom-vault/**", "**/custom.secret.*"],
+            "credential_path_exceptions": ["**/custom.secret.example"],
+            "strict_read_exceptions": [],
+            "protected_paths": ["**/.git", "**/custom.lock", "**/custom.absent"],
+            "instruction_paths": ["**/CUSTOM_GUIDE.md"]
+        }"#,
+    )
+    .expect("custom rules parse");
+    let provider = bwrap();
+    let req: PrepareInput = serde_json::from_value(request(&s, json!({}))).unwrap();
+    let vault = s.path("h/custom-vault/token");
+    let live = s.path("h/p/custom.secret.live");
+    let example = s.path("h/p/custom.secret.example");
+    let lock = s.path("h/p/custom.lock");
+    let absent_file = s.path("h/p/custom.absent");
+    let guide = s.path("h/p/CUSTOM_GUIDE.md");
+    let nested_guide = s.path("h/p/sub/CUSTOM_GUIDE.md");
+
+    for round in 0..2 {
+        for host in [
+            provider
+                .prepare_with_policy(&req, PolicyMode::Host(&custom))
+                .expect("Host(&custom)")
+                .argv_prefix,
+            provider
+                .clone()
+                .with_rules(custom.clone())
+                .prepare(&req)
+                .expect("legacy with_rules().prepare()")
+                .argv_prefix,
+        ] {
+            refused(&cat(&host, &s, &vault), "rules vault read", DENIED);
+            refused(&cat(&host, &s, &live), "rules secret read", DENIED);
+            assert_eq!(
+                allowed(&cat(&host, &s, &example), "rules read exception"),
+                "example-ok\n"
+            );
+            refused(
+                &write_to(&host, &s, &lock),
+                "rules protected write",
+                READ_ONLY,
+            );
+            refused(
+                &write_to(&host, &s, &absent_file),
+                "rules absent protected write",
+                DENIED,
+            );
+            refused(
+                &write_to(&host, &s, &guide),
+                "rules instruction write",
+                READ_ONLY,
+            );
+        }
+        assert!(
+            !std::path::Path::new(&absent_file).exists(),
+            "round {round}: no placeholder left on host"
+        );
+
+        let open = provider
+            .prepare_with_policy(&req, PolicyMode::PolicyOnly)
+            .expect("PolicyOnly")
+            .argv_prefix;
+        assert_eq!(
+            allowed(&cat(&open, &s, &vault), "PolicyOnly vault read"),
+            "vault-token\n"
+        );
+        assert_eq!(
+            allowed(&cat(&open, &s, &live), "PolicyOnly secret read"),
+            "live-secret\n"
+        );
+        allowed(&write_to(&open, &s, &lock), "PolicyOnly lock write");
+        allowed(&write_to(&open, &s, &guide), "PolicyOnly guide write");
+        allowed(
+            &write_to(&open, &s, &absent_file),
+            "PolicyOnly absent creation",
+        );
+        std::fs::remove_file(&absent_file).expect("cleanup");
+    }
+
+    // Write exceptions honor rules.instruction_paths, and operator denies still override both exceptions.
+    let grant_req: PrepareInput =
+        serde_json::from_value(request(&s, json!({ "writeExceptions": [guide] }))).unwrap();
+    let grant_argv = provider
+        .prepare_with_policy(&grant_req, PolicyMode::Host(&custom))
+        .expect("grant")
+        .argv_prefix;
+    allowed(&write_to(&grant_argv, &s, &guide), "granted guide");
+    refused(
+        &write_to(&grant_argv, &s, &nested_guide),
+        "ungranted nested guide",
+        READ_ONLY,
+    );
+
+    let op_req: PrepareInput = serde_json::from_value(request(
+        &s,
+        json!({
+            "writeExceptions": [guide],
+            "operatorReadDenies": ["**/custom.secret.example"],
+            "operatorWriteDenies": ["**/CUSTOM_GUIDE.md"],
+        }),
+    ))
+    .unwrap();
+    let op_argv = provider
+        .prepare_with_policy(&op_req, PolicyMode::Host(&custom))
+        .expect("operator")
+        .argv_prefix;
+    refused(
+        &cat(&op_argv, &s, &example),
+        "operator read overrides rules exception",
+        DENIED,
+    );
+    refused(
+        &write_to(&op_argv, &s, &guide),
+        "operator write overrides write exception",
+        READ_ONLY,
+    );
+}
+
 /// An operator's deny wins over what host mode would open: `.git` stays read-only, and no bundled exception, write
 /// exception, cache or temp exemption reopens one, even when the general lists don't carry it.
 #[test]
@@ -3095,7 +3254,8 @@ fn a_deny_above_a_writable_root_shuts_the_root() {
                 "writableRoots": [s.backend(), wp, sub],
             });
             if preset == "host" {
-                policy["writeExceptions"] = json!([format!("{wp}/AGENTS.md")]);
+                policy["writeExceptions"] =
+                    json!([format!("{wp}/AGENTS.md"), format!("{sub}/AGENTS.md")]);
             }
             policy[list] = json!([deny]);
             prepare(request(&s, policy))
