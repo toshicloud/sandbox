@@ -121,18 +121,15 @@ impl Bwrap {
         probe::probe(self.helper.as_deref()).report(MECHANISM)
     }
 
-    /// [`Bwrap::prepare_with_policy`] in the mode `policy.policy_preset` names: `"none"` is
-    /// [`PolicyMode::PolicyOnly`], and `"host"` or an empty one [`PolicyMode::Host`] with this provider's rules.
+    /// [`Bwrap::prepare_with_policy`] in [`PolicyMode::Host`] with this provider's rules, or the bundled ones. A
+    /// `policy.policy_preset` of `"none"` is refused: only an explicit [`PolicyMode::PolicyOnly`] drops the host's
+    /// protections.
     pub fn prepare(&self, request: &PrepareInput) -> Result<PreparedLaunch, SandboxError> {
-        let policy = request.checked_policy()?;
-        let mode = match (resolve_preset(policy, None)?, &self.rules) {
-            (false, _) => PolicyMode::PolicyOnly,
-            (true, Some(rules)) => PolicyMode::Host(rules),
-            (true, None) => {
-                PolicyMode::Host(PolicyRules::bundled().map_err(SandboxError::internal)?)
-            }
+        let rules = match &self.rules {
+            Some(rules) => rules,
+            None => PolicyRules::bundled().map_err(SandboxError::internal)?,
         };
-        self.prepare_with_policy(request, mode)
+        self.prepare_with_policy(request, PolicyMode::Host(rules))
     }
 
     /// The launch for `request` in `mode`, which holds for this call alone. A `policy.policy_preset` that is
@@ -143,7 +140,7 @@ impl Bwrap {
         mode: PolicyMode<'_>,
     ) -> Result<PreparedLaunch, SandboxError> {
         let policy = request.checked_policy()?;
-        resolve_preset(policy, Some(mode))?;
+        resolve_preset(policy, matches!(mode, PolicyMode::Host(_)))?;
         let unavailable = |reason: String| SandboxError::unavailable(format!("bwrap: {reason}"));
         let helper = self.helper_words().map_err(unavailable)?;
         if let Some(reason) = missing(request, mode) {

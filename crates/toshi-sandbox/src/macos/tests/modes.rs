@@ -444,7 +444,7 @@ fn one_seatbelt_serves_policy_only_and_host_sessions_in_turn() {
 }
 
 #[test]
-fn the_preset_picks_the_mode_and_a_conflict_or_an_unknown_one_is_refused() {
+fn the_preset_never_picks_the_mode_and_a_conflict_or_an_unknown_one_is_refused() {
     let seatbelt = Seatbelt::new();
     let mut request: PrepareInput = serde_json::from_value(wire_request()).unwrap();
     let mut ask = |preset: &str, mode: Option<PolicyMode<'_>>| {
@@ -463,7 +463,6 @@ fn the_preset_picks_the_mode_and_a_conflict_or_an_unknown_one_is_refused() {
     for (preset, mode, host_mode) in [
         ("", None, true),
         ("host", None, true),
-        ("none", None, false),
         ("", Some(only), false),
         ("none", Some(only), false),
         ("", Some(hosted), true),
@@ -474,6 +473,7 @@ fn the_preset_picks_the_mode_and_a_conflict_or_an_unknown_one_is_refused() {
     for (preset, mode) in [
         ("host", Some(only)),
         ("none", Some(hosted)),
+        ("none", None),
         ("strict", None),
         ("NONE", Some(only)),
         ("NONE", Some(hosted)),
@@ -482,13 +482,13 @@ fn the_preset_picks_the_mode_and_a_conflict_or_an_unknown_one_is_refused() {
         assert_eq!(error.kind, Refusal::InvalidArgument, "{preset:?} {mode:?}");
         assert_eq!(error.field.as_deref(), Some("policy.policy_preset"));
     }
-    // The free function reads the preset too.
+    // The free function is host mode alone too.
     let mut p = policy("none");
-    p.policy_preset = "none".into();
-    let r = render(&shipped(), &p, &host()).unwrap();
-    assert_eq!(r, in_mode(PolicyMode::PolicyOnly, &p));
-    p.policy_preset = "open".into();
-    refused_as_invalid(render(&shipped(), &p, &host()), "policy.policy_preset", "");
+    for preset in ["none", "open"] {
+        p.policy_preset = preset.into();
+        let result = render(&shipped(), &p, &host());
+        refused_as_invalid(result, "policy.policy_preset", preset);
+    }
 }
 
 #[test]
@@ -627,6 +627,78 @@ fn an_operator_deny_on_the_data_folder_or_a_worktree_keeps_the_worktree_hidden()
     assert!(!reads(&r, &format!("{wt}/private/key")));
     assert!(!reads(&r, &format!("{wt}/.env.example")));
     assert!(!writes(&r, &format!("{wt}/locked/file")));
+}
+
+/// The denies put back over an opened worktree hold in it alone: the backend keeps the exceptions its own rules make.
+#[test]
+fn a_worktree_s_denies_leave_the_backend_s_exceptions_open() {
+    let wt = format!("{}/worktree/abc/feat", host().agent_home);
+    let second = format!("{}/worktree/abc/fix", host().agent_home);
+    let sibling = format!("{}/worktree/abc/other", host().agent_home);
+    let mut p = policy("none");
+    p.writable_roots.extend([wt.clone(), second.clone()]);
+    // A cache adds rules whose filter is a `require-all` already.
+    p.cache_root = "/cache/session".into();
+    p.writable_roots.push(p.cache_root.clone());
+    p.write_exceptions = vec![
+        format!("{BACKEND}/AGENTS.md"),
+        format!("{second}/AGENTS.md"),
+    ];
+    let r = hosted(&p);
+    assert_eq!(family(&r, "WORKTREE_ROOT"), [&wt, &second]);
+    for root in [BACKEND, &wt, &second] {
+        let at = |name: &str| format!("{root}/{name}");
+        assert!(reads(&r, &at("src/a.rs")) && writes(&r, &at("src/a.rs")));
+        assert!(reads(&r, &at(".env.example")), "{root}");
+        for hidden in [".env", "sub/.env.local"] {
+            assert!(
+                !reads(&r, &at(hidden)) && !writes(&r, &at(hidden)),
+                "{root}"
+            );
+        }
+        for kept in [
+            ".git",
+            ".git/hooks/pre-commit",
+            ".vscode/a.json",
+            "sub/AGENTS.md",
+        ] {
+            assert!(!writes(&r, &at(kept)), "{root}/{kept}");
+        }
+        assert_eq!(writes(&r, &at("AGENTS.md")), root != wt, "{root}");
+    }
+    assert!(writes(&r, "/cache/session/pkg/.vscode/a.json"));
+    for file in ["a.rs", ".env.example", "AGENTS.md"] {
+        let path = format!("{sibling}/{file}");
+        assert!(!reads(&r, &path) && !writes(&r, &path), "{path}");
+    }
+
+    // Every rule after the worktrees' own allows names a worktree or was in the template.
+    let first = lines_with(
+        &r,
+        "(allow file-write* (subpath (param \"WORKTREE_ROOT_0\")))",
+    )[0];
+    let head = lines_with(&r, "#\"/HEAD$\"")[0];
+    for line in &live(&r)[first..head] {
+        let except = line.starts_with("(allow file-write* (literal (param \"WRITE_EXCEPT_");
+        assert!(line.contains("WORKTREE_ROOT_") || except, "{line}");
+        let (_, rest) = parse_sx(line).expect("balanced");
+        assert_eq!(rest, "", "{line}");
+        assert_eq!(line.matches("(require-all").count().max(1), 1, "{line}");
+        let message = line.contains("(with message \"toshi-agent sandbox: ");
+        assert_eq!(message, line.starts_with("(deny"), "{line}");
+    }
+
+    // An operator's deny wins in both.
+    p.operator_read_denies = owned(["**/.env*"]);
+    p.operator_write_denies = owned(["**/AGENTS.md", "**/generated"]);
+    let r = hosted(&p);
+    for root in [BACKEND, &wt, &second] {
+        let at = |name: &str| format!("{root}/{name}");
+        assert!(!reads(&r, &at(".env.example")), "{root}");
+        assert!(!writes(&r, &at("AGENTS.md")), "{root}");
+        assert!(!writes(&r, &at("generated/a.rs")), "{root}");
+        assert!(reads(&r, &at("src/a.rs")) && writes(&r, &at("src/a.rs")));
+    }
 }
 
 #[test]

@@ -56,9 +56,10 @@ pub struct SandboxPolicy {
     pub cache_root: String,
     /// Values for policy expansion, not a child process environment.
     pub env: HashMap<String, String>,
-    /// Optional built-in host preset: empty/absent (legacy `"host"`), `"host"`, or `"none"`.
-    /// Unknown values or conflicts with an explicit [`PolicyMode`] fail closed with
-    /// [`Refusal::InvalidArgument`].
+    /// The mode the caller expects: empty/absent (either), `"host"`, or `"none"`. It never picks the
+    /// mode: `prepare` is always [`PolicyMode::Host`], and only `prepare_with_policy` runs
+    /// [`PolicyMode::PolicyOnly`]. An unknown value or one that names the other mode fails closed
+    /// with [`Refusal::InvalidArgument`].
     pub policy_preset: String,
     /// Explicit operator-configured read denies, kept distinct from bundled host lists so
     /// bundled host read exceptions never reopen an operator deny.
@@ -74,36 +75,19 @@ pub struct SandboxPolicy {
     pub session_tmp_parent: String,
 }
 
-/// Validate `policy.policy_preset` and check compatibility with an optional explicit [`PolicyMode`].
-/// Returns `true` for Host mode and `false` for PolicyOnly mode.
-pub(crate) fn resolve_preset(
-    policy: &SandboxPolicy,
-    explicit: Option<PolicyMode<'_>>,
-) -> Result<bool, SandboxError> {
-    match policy.policy_preset.as_str() {
-        "" => Ok(!matches!(explicit, Some(PolicyMode::PolicyOnly))),
-        "host" => {
-            if matches!(explicit, Some(PolicyMode::PolicyOnly)) {
-                return Err(SandboxError::invalid_argument(
-                    "policy.policy_preset",
-                    "policy_preset \"host\" conflicts with PolicyOnly enforcement mode",
-                ));
-            }
-            Ok(true)
+/// Check `policy.policy_preset` against the mode a call runs in: Host with `host_mode`, else PolicyOnly. The preset
+/// never picks the mode, so one that names the other mode is refused, as an unknown one is.
+pub(crate) fn resolve_preset(policy: &SandboxPolicy, host_mode: bool) -> Result<(), SandboxError> {
+    let refused = |why: String| Err(SandboxError::invalid_argument("policy.policy_preset", why));
+    match (policy.policy_preset.as_str(), host_mode) {
+        ("", _) | ("host", true) | ("none", false) => Ok(()),
+        ("host", false) => {
+            refused("policy_preset \"host\" conflicts with PolicyOnly enforcement mode".into())
         }
-        "none" => {
-            if matches!(explicit, Some(PolicyMode::Host(_))) {
-                return Err(SandboxError::invalid_argument(
-                    "policy.policy_preset",
-                    "policy_preset \"none\" conflicts with Host enforcement mode",
-                ));
-            }
-            Ok(false)
+        ("none", true) => {
+            refused("policy_preset \"none\" conflicts with Host enforcement mode".into())
         }
-        other => Err(SandboxError::invalid_argument(
-            "policy.policy_preset",
-            format!("{other:?} isn't a policy preset: none or host"),
-        )),
+        (other, _) => refused(format!("{other:?} isn't a policy preset: none or host")),
     }
 }
 
@@ -229,34 +213,24 @@ mod lib_tests {
 
     #[test]
     fn resolve_preset_enforces_defaults_compatibility_and_unknown_rejection() {
-        let rules = PolicyRules::empty();
         let mut p = SandboxPolicy::default();
-
-        assert_eq!(resolve_preset(&p, None), Ok(true));
-        assert_eq!(resolve_preset(&p, Some(PolicyMode::Host(&rules))), Ok(true));
-        assert_eq!(resolve_preset(&p, Some(PolicyMode::PolicyOnly)), Ok(false));
-
-        p.policy_preset = "host".into();
-        assert_eq!(resolve_preset(&p, None), Ok(true));
-        assert_eq!(resolve_preset(&p, Some(PolicyMode::Host(&rules))), Ok(true));
-        let err = resolve_preset(&p, Some(PolicyMode::PolicyOnly)).unwrap_err();
-        assert_eq!(err.kind, Refusal::InvalidArgument);
-        assert_eq!(err.field.as_deref(), Some("policy.policy_preset"));
-
-        p.policy_preset = "none".into();
-        assert_eq!(resolve_preset(&p, None), Ok(false));
-        assert_eq!(resolve_preset(&p, Some(PolicyMode::PolicyOnly)), Ok(false));
-        let err = resolve_preset(&p, Some(PolicyMode::Host(&rules))).unwrap_err();
-        assert_eq!(err.kind, Refusal::InvalidArgument);
-        assert_eq!(err.field.as_deref(), Some("policy.policy_preset"));
-
-        for bad in ["NONE", "HOST", "strict", "default", " "] {
-            p.policy_preset = bad.into();
-            for mode in [None, Some(PolicyMode::PolicyOnly), Some(PolicyMode::Host(&rules))] {
-                let err = resolve_preset(&p, mode).unwrap_err();
-                assert_eq!(err.kind, Refusal::InvalidArgument, "{bad}");
-                assert_eq!(err.field.as_deref(), Some("policy.policy_preset"), "{bad}");
-            }
+        for (preset, host_mode) in [("", true), ("", false), ("host", true), ("none", false)] {
+            p.policy_preset = preset.into();
+            assert_eq!(resolve_preset(&p, host_mode), Ok(()), "{preset:?}");
+        }
+        for (preset, host_mode) in [("host", false), ("none", true)]
+            .into_iter()
+            .chain(["NONE", "HOST", "strict", "default", " "].map(|bad| (bad, true)))
+            .chain(["NONE", "HOST", "strict", "default", " "].map(|bad| (bad, false)))
+        {
+            p.policy_preset = preset.into();
+            let err = resolve_preset(&p, host_mode).unwrap_err();
+            assert_eq!(err.kind, Refusal::InvalidArgument, "{preset:?}");
+            assert_eq!(
+                err.field.as_deref(),
+                Some("policy.policy_preset"),
+                "{preset:?}"
+            );
         }
     }
 }

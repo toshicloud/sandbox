@@ -60,7 +60,7 @@ pub(crate) struct Mounts {
     pub cache_root: Option<String>,
     /// Non-disposable `.git` folders bound on themselves so they can't be renamed or removed.
     pub git: Vec<String>,
-    /// Read-only binds inside a root.
+    /// Read-only binds inside a root, or over a whole one.
     pub frozen: Vec<String>,
     /// Exact granted regular files below a frozen folder, re-bound read-write after `frozen` and before `hidden`.
     pub write_rebinds: Vec<String>,
@@ -335,9 +335,31 @@ impl Mounts {
             });
         }
 
-        let op_frozen = covered(op_frozen, &plan.operator_frozen, &[]);
+        // The home that may be carved open: its own deny doesn't close a worktree in it, any other over it does.
+        let carved = home.clone();
+        let beside_home = |specs: &[String]| -> Vec<String> {
+            let names_home = |spec: &String| {
+                let base = spec.strip_suffix("/**").unwrap_or(spec);
+                carved.is_some() && (carved.as_deref() == Some(base) || real(base) == carved)
+            };
+            (specs.iter().filter(|spec| !names_home(spec)))
+                .cloned()
+                .collect()
+        };
+        let mut op_frozen = covered(op_frozen, &plan.operator_frozen, &[]);
+        for c in denied_roots(plan, &roots, &op_frozen, &plan.operator_frozen) {
+            push_covered(&mut op_frozen, c);
+        }
         let mut hidden = covered(hidden, &plan.hidden, &plan.exceptions);
-        for c in covered(op_hidden, &plan.operator_hidden, &[]) {
+        for c in denied_roots(plan, &roots, &[], &beside_home(&plan.hidden)) {
+            if !excepted(&c.path, &plan.exceptions) {
+                push_covered(&mut hidden, c);
+            }
+        }
+        for c in covered(op_hidden, &plan.operator_hidden, &[])
+            .into_iter()
+            .chain(denied_roots(plan, &roots, &[], &plan.operator_hidden))
+        {
             push_covered(&mut hidden, c);
         }
         hidden.retain(|c| kept(&c.path));
@@ -394,6 +416,25 @@ impl Mounts {
             .chain(op_frozen)
         {
             push_covered(&mut frozen, path);
+        }
+        // A frozen folder above a root is no mount of its own: it goes on the root. The cache root skips the policy's
+        // `**/` denies here too, and an operator's are in `op_frozen` for every root.
+        let above: Vec<Covered> = (frozen.iter())
+            .filter(|c| carved.as_ref() != Some(&c.path))
+            .cloned()
+            .collect();
+        let specs = beside_home(&plan.frozen);
+        let (cache, others): (Vec<String>, Vec<String>) =
+            (roots.iter().cloned()).partition(|root| cache_root.as_deref() == Some(root.as_str()));
+        let rooted: Vec<String> = (specs.iter())
+            .filter(|spec| !spec.starts_with("**/"))
+            .cloned()
+            .collect();
+        for c in denied_roots(plan, &others, &above, &specs)
+            .into_iter()
+            .chain(denied_roots(plan, &cache, &above, &rooted))
+        {
+            push_covered(&mut frozen, c);
         }
         frozen.retain(|c| kept(&c.path));
         let mut frozen: Vec<Covered> = frozen
@@ -521,6 +562,32 @@ fn session_tmp(plan: &Plan) -> Result<Option<(String, String)>, WalkError> {
 /// own folder. A mount there would make its name again, and a placeholder would land in another session's folder.
 fn wiped(path: &str, session: Option<&(String, String)>) -> bool {
     session.is_some_and(|(parent, own)| below(path, parent) && !at_or_under(path, own))
+}
+
+/// Each of `roots` a deny covers whole: one that is, or is inside, a folder of `found` or a path `specs` name, by its
+/// real path or as the plan wrote it. A walk sees only the names inside a root, so a deny that ends at the root or
+/// above it is found here alone.
+fn denied_roots(
+    plan: &Plan,
+    roots: &[String],
+    found: &[Covered],
+    specs: &[String],
+) -> Vec<Covered> {
+    let named = |root: &String| {
+        covers(specs, root)
+            || (plan.roots.iter())
+                .any(|raw| raw != root && covers(specs, raw) && real(raw).as_ref() == Some(root))
+    };
+    roots
+        .iter()
+        .filter(|root| {
+            (found.iter()).any(|c| c.folder && at_or_under(root, &c.path)) || named(root)
+        })
+        .map(|root| Covered {
+            path: root.clone(),
+            folder: true,
+        })
+        .collect()
 }
 
 fn push_covered(list: &mut Vec<Covered>, covered: Covered) {

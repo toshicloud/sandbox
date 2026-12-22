@@ -93,13 +93,11 @@ impl Seatbelt {
         Ok(Self::bare().with_template(denies::from_profile(profile, rules)?))
     }
 
-    /// Prepares `request` with the deny lists this sandbox was built with, or, when the policy's preset is `none`,
-    /// as [`PolicyMode::PolicyOnly`].
+    /// Prepares `request` in host mode with the deny lists this sandbox was built with. A policy whose preset is
+    /// `none` is refused: only an explicit [`PolicyMode::PolicyOnly`] drops the host's protections.
     pub fn prepare(&self, request: &PrepareInput) -> Result<PreparedLaunch, SandboxError> {
         let policy = request.checked_policy()?;
-        if !crate::resolve_preset(policy, None)? {
-            return self.prepare_with_policy(request, PolicyMode::PolicyOnly);
-        }
+        crate::resolve_preset(policy, true)?;
         let template = self.template()?;
         let host = HostPaths::of(request).map_err(unavailable)?;
         render(template, policy, &host).map(launch)
@@ -113,7 +111,7 @@ impl Seatbelt {
         mode: PolicyMode<'_>,
     ) -> Result<PreparedLaunch, SandboxError> {
         let policy = request.checked_policy()?;
-        crate::resolve_preset(policy, Some(mode))?;
+        crate::resolve_preset(policy, matches!(mode, PolicyMode::Host(_)))?;
         let template = self.template()?;
         let host = match mode {
             PolicyMode::PolicyOnly => HostPaths::of_policy_only(request),

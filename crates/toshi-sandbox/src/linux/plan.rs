@@ -55,7 +55,7 @@ pub struct Plan {
     pub operator_hidden: Vec<String>,
     /// What a hidden entry leaves readable: `read_exceptions`.
     pub exceptions: Vec<String>,
-    /// Read-only binds inside a root: `write_denies`, then in host mode the hooks folders.
+    /// Read-only binds inside a root, or over a whole one: `write_denies`, then in host mode the hooks folders.
     pub frozen: Vec<String>,
     /// `operator_write_denies`: frozen too, with no `.git`, cache, temp or `write_exceptions` exemption.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,19 +148,17 @@ impl HostPaths {
 }
 
 impl Plan {
-    /// The plan for `policy` and `request`'s paths, the helper being `helper`, in the mode `policy.policy_preset`
-    /// names, host mode with the bundled rules. A path that isn't absolute and clean, a pattern that isn't absolute,
-    /// `~/` or `**/`, or a network mode it can't carry is the caller's error.
+    /// The plan for `policy` and `request`'s paths, the helper being `helper`, in host mode with the bundled
+    /// rules. A `policy.policy_preset` of `"none"`, a path that isn't absolute and clean, a pattern that isn't
+    /// absolute, `~/` or `**/`, or a network mode it can't carry is the caller's error.
     pub fn of(
         policy: &SandboxPolicy,
         request: &PrepareInput,
         helper: &[String],
     ) -> Result<Plan, SandboxError> {
-        let mode = match resolve_preset(policy, None)? {
-            true => PolicyMode::Host(PolicyRules::bundled().map_err(SandboxError::internal)?),
-            false => PolicyMode::PolicyOnly,
-        };
-        Self::with_policy(policy, request, helper, mode)
+        resolve_preset(policy, true)?;
+        let rules = PolicyRules::bundled().map_err(SandboxError::internal)?;
+        Self::with_policy(policy, request, helper, PolicyMode::Host(rules))
     }
 
     /// [`Plan::of`] in `mode`, which the caller has checked against `policy.policy_preset`.

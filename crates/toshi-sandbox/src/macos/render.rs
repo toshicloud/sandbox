@@ -82,15 +82,15 @@ impl Params {
 /// Bare `.git` pattern: surgical subpaths protect config/hooks/info without locking index/objects/refs.
 const GIT_PATTERN: &str = "**/.git";
 
-/// A profile for `policy` on a host whose resolved paths are `host`, with `template`'s own deny lists, or none of
-/// the host's protections when the policy's preset is `none`.
+/// A profile for `policy` on a host whose resolved paths are `host`, in host mode with `template`'s own deny
+/// lists. A policy whose preset is `none` is refused.
 pub fn render(
     template: &Template,
     policy: &SandboxPolicy,
     host: &HostPaths,
 ) -> Result<Rendered, SandboxError> {
-    let host_mode = crate::resolve_preset(policy, None)?;
-    render_profile(template, policy, host, host_mode)
+    crate::resolve_preset(policy, true)?;
+    render_profile(template, policy, host, true)
 }
 
 /// A profile for `policy` from `template`'s text in `mode`, whatever deny lists `template` carries: `Host`'s rules
@@ -101,7 +101,7 @@ pub fn render_with_policy(
     host: &HostPaths,
     mode: PolicyMode<'_>,
 ) -> Result<Rendered, SandboxError> {
-    crate::resolve_preset(policy, Some(mode))?;
+    crate::resolve_preset(policy, matches!(mode, PolicyMode::Host(_)))?;
     match mode {
         PolicyMode::PolicyOnly => render_profile(template, policy, host, false),
         PolicyMode::Host(rules) => {
@@ -619,6 +619,8 @@ fn render_profile(
     // never `.trees` or sibling folders) after the TOSHI_AGENT_HOME denies, then immediately
     // re-apply all read/write/credential/git/hook denies so `<worktree>/.git`, hooks, and
     // credentials stay denied while disposable `$TMPDIR/<subdir>/.git` rules below remain intact.
+    // Each is scoped to the worktree: outside it the rules above stand, with their own exceptions,
+    // which an unscoped deny here would take back.
     if !worktree_roots.is_empty() {
         let wt_ids = params.family("WORKTREE_ROOT", 0, &worktree_roots);
         let wt_read_ids: Vec<usize> = wt_ids
@@ -643,15 +645,17 @@ fn render_profile(
                 anchor::WORKTREE_WRITE.replace("WORKTREE_ROOT_<n>", &format!("WORKTREE_ROOT_{n}"))
             })
             .collect();
+        let mut read_lines = Vec::new();
         for n in &read_folder_ids {
-            wt_lines.push(
+            read_lines.push(
                 anchor::READ_DENY_SUBPATH.replace("READ_DENY_<n>", &format!("READ_DENY_{n}")),
             );
         }
         for n in &read_pattern_ids {
-            wt_lines
+            read_lines
                 .push(anchor::READ_DENY_REGEX.replace("READ_DENY_<n>", &format!("READ_DENY_{n}")));
         }
+        wt_lines.extend(in_worktrees(&wt_read_ids, &read_lines)?);
         // Constrain replayed read exceptions strictly to authorized readable worktree subpaths so
         // an exception such as `**/.env.example` never reopens sibling worktrees or strict-read dirs.
         for wt in &wt_read_ids {
@@ -661,16 +665,18 @@ fn render_profile(
                 ));
             }
         }
-        wt_lines.extend(op_read_lines.iter().cloned());
-        wt_lines.extend(again(anchor::WRITE_DENY, &inst_folders, 0));
-        wt_lines.extend(again_regex(&inst_patterns));
+        wt_lines.extend(in_worktrees(&wt_read_ids, &op_read_lines)?);
+        let mut inst_lines = again(anchor::WRITE_DENY, &inst_folders, 0);
+        inst_lines.extend(again_regex(&inst_patterns));
+        wt_lines.extend(in_worktrees(&wt_ids, &inst_lines)?);
         for (&id, path) in write_except_ids.iter().zip(&write_exceptions) {
             if worktree_roots.iter().any(|wt| at_or_under(path, wt)) {
                 wt_lines.push(write_except_line(id));
             }
         }
-        wt_lines.extend(again(anchor::WRITE_DENY, &prot_folders, 0));
-        wt_lines.extend(again_regex(&prot_patterns));
+        let mut prot_lines = again(anchor::WRITE_DENY, &prot_folders, 0);
+        prot_lines.extend(again_regex(&prot_patterns));
+        wt_lines.extend(in_worktrees(&wt_ids, &prot_lines)?);
         draft.replace_commented(anchor::WORKTREE_WRITE, wt_lines)?;
     }
     // A path hidden from reads stays put: no rename or unlink of it or of a folder above it, in any writable root,
@@ -915,6 +921,47 @@ fn unless_excepted(
         format!("(require-all {filter}{nots})")
     };
     Ok(format!("{}{filter}{}", &clause[..start], &clause[end..]))
+}
+
+/// Each of `lines`, a rule with one filter, once per worktree of `ids`, holding only inside that worktree. A filter
+/// that is a `require-all` already takes the worktree as one more part.
+fn in_worktrees(ids: &[usize], lines: &[String]) -> Result<Vec<String>, SandboxError> {
+    let mut out = Vec::with_capacity(ids.len() * lines.len());
+    for n in ids {
+        for line in lines {
+            let (start, end) = filter_span(line)
+                .ok_or_else(|| drift(format!("clause {line} has no filter to narrow")))?;
+            let filter = &line[start..end];
+            let parts = filter
+                .strip_prefix("(require-all ")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .unwrap_or(filter);
+            out.push(format!(
+                r#"{}(require-all (subpath (param "WORKTREE_ROOT_{n}")) {parts}){}"#,
+                &line[..start],
+                &line[end..]
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Where the first expression inside `rule`'s own starts and ends: its filter. The renderer's clauses hold no
+/// parenthesis in a string.
+fn filter_span(rule: &str) -> Option<(usize, usize)> {
+    let start = rule.find(" (")? + 1;
+    let mut depth = 0usize;
+    for (at, c) in rule[start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some((start, start + at + 1));
+        }
+    }
+    None
 }
 
 /// Whether `path` is `folder` or inside it.

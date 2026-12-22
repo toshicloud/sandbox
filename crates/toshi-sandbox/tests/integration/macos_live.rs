@@ -758,10 +758,10 @@ fn a_session_reaches_only_its_own_temp_folder_under_a_root_that_holds_them_all()
     for folder in ["o/run/sessions/s1", "o/run/sessions/s2"] {
         std::fs::create_dir_all(s.path(folder)).expect("the sessions' folders are made");
     }
-    s.write("o/run/sessions/s2/secret", "other-session");
+    s.write("o/run/sessions/s2/data.txt", "other-session");
     let seatbelt = Seatbelt::new();
     let parent = s.path("o/run/sessions");
-    let secret = s.path("o/run/sessions/s2/secret");
+    let sibling_file = s.path("o/run/sessions/s2/data.txt");
     let policy = |parent: &str| {
         json!({
             "writableRoots": [s.backend(), s.path("o")],
@@ -783,17 +783,20 @@ fn a_session_reaches_only_its_own_temp_folder_under_a_root_that_holds_them_all()
             "a write beside the sessions' folder",
         );
 
-        denied(&sh(&argv, &s, CAT, &[&secret]), "another session's file");
+        denied(
+            &sh(&argv, &s, CAT, &[&sibling_file]),
+            "another session's file",
+        );
         denied(
             &run(&argv, &s, &["/bin/ls", &parent]),
             "listing the sessions",
         );
         denied(
-            &sh(&argv, &s, WRITE, &[&secret]),
+            &sh(&argv, &s, WRITE, &[&sibling_file]),
             "a write to another session's file",
         );
         denied(
-            &run(&argv, &s, &["/bin/rm", "-f", &secret]),
+            &run(&argv, &s, &["/bin/rm", "-f", &sibling_file]),
             "removing another session's file",
         );
         for name in ["s3", "s1-evil"] {
@@ -807,12 +810,15 @@ fn a_session_reaches_only_its_own_temp_folder_under_a_root_that_holds_them_all()
                 &format!("renaming {folder}"),
             );
         }
-        assert!(s.exists("o/run/sessions/s2/secret") && !s.exists("o/moved"));
+        assert!(s.exists("o/run/sessions/s2/data.txt") && !s.exists("o/moved"));
 
         // Twin: without the parent the broad root opens every session's folder.
         let open = prepare_in(&seatbelt, request(&s, policy(""), json!({})), mode);
         assert_eq!(
-            allowed(&sh(&open, &s, CAT, &[&secret]), "the other session's file"),
+            allowed(
+                &sh(&open, &s, CAT, &[&sibling_file]),
+                "the other session's file"
+            ),
             "other-session"
         );
     }

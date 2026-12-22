@@ -34,6 +34,14 @@ fn helper() -> Vec<String> {
     vec![EXE.to_string(), "helper".to_string()]
 }
 
+/// The plan in the mode the policy's preset names for a test: `Plan::of` itself is host mode alone.
+fn plan_by_preset(policy: &SandboxPolicy, request: &PrepareInput) -> Result<Plan, SandboxError> {
+    match policy.policy_preset.as_str() {
+        "none" => Plan::with_policy(policy, request, &helper(), PolicyMode::PolicyOnly),
+        _ => Plan::of(policy, request, &helper()),
+    }
+}
+
 /// A policy for `mode` with the backend as its one writable root and HOME set.
 fn policy(mode: &str) -> SandboxPolicy {
     SandboxPolicy {
@@ -1194,7 +1202,7 @@ impl Tree {
             agent_home: self.path("a"),
             ..Default::default()
         };
-        Plan::of(&policy, &request, &helper()).expect("the tree's policy plans")
+        plan_by_preset(&policy, &request).expect("the tree's policy plans")
     }
 }
 
@@ -3751,7 +3759,7 @@ fn one_provider_alternates_modes_and_only_host_mode_protects_the_host_s_paths() 
 }
 
 #[test]
-fn a_preset_picks_the_mode_and_an_unknown_or_conflicting_one_is_refused() {
+fn a_preset_never_picks_the_mode_and_an_unknown_or_conflicting_one_is_refused() {
     let provider = Bwrap::new().with_helper(helper());
     let rules = PolicyRules::empty();
     let modes = [PolicyMode::PolicyOnly, PolicyMode::Host(&rules)];
@@ -3760,9 +3768,20 @@ fn a_preset_picks_the_mode_and_an_unknown_or_conflicting_one_is_refused() {
         p.policy_preset = preset.to_string();
         request(&p)
     };
-    for (preset, host) in [("", true), ("host", true), ("none", false)] {
-        let plan = carried(provider.prepare(&with(preset)));
-        assert_eq!(plan.host_mode, host, "{preset:?}");
+    for preset in ["", "host", "none"] {
+        let asked = with(preset);
+        let legacy = provider.prepare(&asked);
+        let planned = Plan::of(&policy_of(&asked), &asked, &helper());
+        if preset == "none" {
+            // A caller that names no mode keeps the host's protections, or is refused.
+            invalid(legacy, "policy.policy_preset");
+            invalid(planned, "policy.policy_preset");
+            let own_rules = provider.clone().with_rules(rules.clone());
+            invalid(own_rules.prepare(&asked), "policy.policy_preset");
+        } else {
+            assert!(carried(legacy).host_mode, "{preset:?}");
+            assert!(planned.unwrap().host_mode, "{preset:?}");
+        }
         let [only, hosted] = modes.map(|mode| provider.prepare_with_policy(&with(preset), mode));
         if preset == "host" {
             invalid(only, "policy.policy_preset");
@@ -3872,6 +3891,151 @@ fn an_operator_s_deny_over_the_agent_s_home_closes_its_worktrees() {
     let m = Mounts::find(&t.plan_in("a/worktree/r/wt1", |p| p.policy_preset = "none".into()));
     assert!(m.ancestor_hidden.is_empty() && m.hidden.is_empty(), "{m:?}");
     assert_eq!(m.roots, [wt]);
+}
+
+/// The roots `m` leaves writable.
+fn open_roots(m: &Mounts) -> Vec<String> {
+    let shut = |root: &&String| {
+        let over = |path: &String| path == *root || below(root, path);
+        m.frozen.iter().any(over) || m.hidden.iter().any(|c| c.folder && over(&c.path))
+    };
+    m.roots.iter().filter(|root| !shut(root)).cloned().collect()
+}
+
+#[test]
+fn a_deny_above_a_root_covers_the_root() {
+    let t = Tree::new(&["p", "h", "a", "w/p/in/.git", "x/locked/sub"]);
+    t.write("w/p/AGENTS.md");
+    t.link(&t.path("x/locked"), "named");
+    let (p, wp, sub) = (t.path("p"), t.path("w/p"), t.path("x/locked/sub"));
+    let agents = t.path("w/p/AGENTS.md");
+    let (w, x) = (t.path("w"), t.path("x"));
+    let cases = [
+        (w.clone(), &wp),
+        (format!("{w}/**"), &wp),
+        (wp.clone(), &wp),
+        ("**/w/p".to_string(), &wp),
+        ("**/locked".to_string(), &sub),
+        ("**/locked/**".to_string(), &sub),
+        ("**/l?cked/*".to_string(), &sub),
+        ("**/sub".to_string(), &sub),
+        ("**/named/**".to_string(), &sub),
+        (t.path("named"), &sub),
+        (format!("{x}/**/sub"), &sub),
+    ];
+    for preset in ["host", "none"] {
+        let find = |list: usize, deny: &str| {
+            Mounts::find(&t.plan(|policy| {
+                policy.policy_preset = preset.to_string();
+                policy
+                    .writable_roots
+                    .extend([wp.clone(), t.path("named/sub")]);
+                if preset == "host" {
+                    policy.write_exceptions = vec![agents.clone()];
+                }
+                let lists = [
+                    &mut policy.operator_write_denies,
+                    &mut policy.write_denies,
+                    &mut policy.operator_read_denies,
+                    &mut policy.read_denies,
+                ];
+                lists.into_iter().nth(list).unwrap().push(deny.to_string());
+            }))
+        };
+        let twin = find(0, "**/unrelated");
+        assert_eq!(open_roots(&twin), [p.clone(), wp.clone(), sub.clone()]);
+        assert_eq!(twin.write_exceptions.len(), usize::from(preset == "host"));
+        for (deny, shut) in &cases {
+            for list in 0..4 {
+                let what = format!("{preset}, list {list}, {deny}");
+                let m = find(list, deny);
+                let open = [&p, &wp, &sub].into_iter().filter(|root| root != shut);
+                assert_eq!(open_roots(&m), open.cloned().collect::<Vec<_>>(), "{what}");
+                let writes = list < 2;
+                assert_eq!(m.frozen.contains(shut), writes, "{what}: {m:?}");
+                if *shut == &wp {
+                    assert!(m.write_exceptions.is_empty(), "{what}: {m:?}");
+                    assert!(m.write_rebinds.is_empty(), "{what}: {m:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deny_above_the_cache_the_session_s_temp_folder_or_a_worktree_covers_it() {
+    // The cache root skips the policy's own patterns, and never an operator's or an absolute one.
+    let t = Tree::new(&["p", "h", "a", "x/.vscode/cache", "b/s/own", "b/s/sib"]);
+    let cache = t.path("x/.vscode/cache");
+    for (operator, deny, open) in [
+        (false, "**/.vscode/**".to_string(), true),
+        (false, t.path("x"), false),
+        (true, "**/.vscode/**".to_string(), false),
+    ] {
+        let m = Mounts::find(&t.plan(|p| {
+            p.cache_root = cache.clone();
+            let list = match operator {
+                true => &mut p.operator_write_denies,
+                false => &mut p.write_denies,
+            };
+            list.push(deny.clone());
+        }));
+        assert_eq!(m.cache_root.as_ref(), Some(&cache), "{deny}");
+        assert_eq!(!m.frozen.contains(&cache), open, "{deny}: {m:?}");
+    }
+
+    // The session's own temp folder is read-only in the mask, which stays.
+    let (parent, own) = (t.path("b/s"), t.path("b/s/own"));
+    for preset in ["host", "none"] {
+        for deny in [t.path("b"), format!("{}/**", t.path("b")), "**/s/**".into()] {
+            let plan = t.plan(|p| {
+                p.policy_preset = preset.to_string();
+                p.env.insert("TMPDIR".into(), own.clone());
+                p.session_tmp_parent = parent.clone();
+                p.operator_write_denies = vec![deny.clone()];
+            });
+            let m = Mounts::find(&plan);
+            assert_eq!(m.frozen, std::slice::from_ref(&own), "{preset}, {deny}");
+            assert_eq!(m.session_tmp_parent, Some((parent.clone(), own.clone())));
+            let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
+            let order = [
+                at(&argv, &["--tmpfs", &parent]),
+                at(&argv, &["--ro-bind", &own, &own]),
+                at(&argv, &["--remount-ro", &parent]),
+            ];
+            assert!(order.is_sorted(), "{order:?} in {argv:?}");
+        }
+    }
+
+    // The agent's own home is carved open for a worktree, but no deny between the two is.
+    let t = Tree::new(&["h/.local/share/toshi/agent/worktree/r/wt1"]);
+    let home = t.path("h/.local/share/toshi/agent");
+    let wt = format!("{home}/worktree/r/wt1");
+    let find = |operator: bool, deny: String| {
+        let mut p = policy("none");
+        p.writable_roots = vec![wt.clone()];
+        p.env.insert("HOME".to_string(), t.path("h"));
+        p.write_denies = vec![format!("{home}/**")];
+        match operator {
+            true => p.operator_write_denies.push(deny),
+            false => p.write_denies.push(deny),
+        }
+        let request = PrepareInput {
+            backend_root: wt.clone(),
+            agent_home: home.clone(),
+            ..request(&p)
+        };
+        Mounts::find(&Plan::of(&p, &request, &helper()).expect("a plan"))
+    };
+    let open = find(false, "**/unrelated".into());
+    assert_eq!(open.ancestor_hidden, std::slice::from_ref(&home));
+    assert_eq!(open_roots(&open), std::slice::from_ref(&wt), "{open:?}");
+    for operator in [false, true] {
+        for deny in [format!("{home}/worktree/**"), "**/r/**".to_string()] {
+            let m = find(operator, deny.clone());
+            assert!(open_roots(&m).is_empty(), "{operator}, {deny}: {m:?}");
+        }
+    }
 }
 
 #[test]
@@ -4082,7 +4246,7 @@ fn a_session_temp_parent_is_the_folder_right_over_tmpdir_and_masks_nothing_the_b
         if let Some(tmp) = tmp {
             p.env.insert("TMPDIR".to_string(), tmp.to_string());
         }
-        Plan::of(&p, &request(&p), &helper())
+        plan_by_preset(&p, &request(&p))
     };
     for preset in ["host", "none"] {
         let plan = plan_for("/var/tmp/s/", Some("/var/tmp/s/one"), preset).unwrap();
