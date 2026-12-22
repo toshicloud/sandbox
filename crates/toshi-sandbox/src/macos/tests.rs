@@ -7,6 +7,8 @@ use crate::macos::template::{Denies, anchor, named_params};
 use crate::macos::{HostPaths, Rendered, SANDBOX_EXEC, Seatbelt, Template, render};
 use serde_json::{Value, json};
 
+mod modes;
+
 const FIXTURE: &str = include_str!("tests/fixture.sbpl");
 /// What the test template's fixed rules hold.
 const COVERED: [&str; 4] = ["~/.ssh/**", "**/.env", "**/.git", "**/.git/hooks/**"];
@@ -1515,7 +1517,7 @@ fn managed_worktree_under_agent_home_carves_out_after_agent_home_and_reapplies_d
         .map(|(k, _)| k.clone())
         .expect("READ_DENY for **/.env");
     let env_deny_after = rpos(&format!(
-        r#"(deny file-read* (regex (param "{env_param}"))"#
+        r#"(deny file-read* (require-all (subpath (param "WORKTREE_ROOT_0")) (regex (param "{env_param}")))"#
     ));
     assert!(
         env_deny_after > wt_write_allow,
@@ -1536,7 +1538,9 @@ fn managed_worktree_under_agent_home_carves_out_after_agent_home_and_reapplies_d
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| panic!("WRITE_DENY for {pat}"));
         assert!(
-            rpos(&format!(r#"(deny file-write* (regex (param "{wp}"))"#)) > wt_write_allow,
+            rpos(&format!(
+                r#"(deny file-write* (require-all (subpath (param "WORKTREE_ROOT_0")) (regex (param "{wp}")))"#
+            )) > wt_write_allow,
             "{pat}"
         );
     }

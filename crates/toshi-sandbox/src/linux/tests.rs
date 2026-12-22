@@ -2,6 +2,8 @@
 use crate::Refusal;
 use std::path::PathBuf;
 
+use crate::PolicyMode;
+use crate::PolicyRules;
 use crate::PrepareInput;
 use crate::SandboxError;
 use crate::SandboxPolicy;
@@ -30,6 +32,14 @@ const EXE: &str = "/opt/toshi/bin/toshi-agent";
 
 fn helper() -> Vec<String> {
     vec![EXE.to_string(), "helper".to_string()]
+}
+
+/// The plan in the mode the policy's preset names for a test: `Plan::of` itself is host mode alone.
+fn plan_by_preset(policy: &SandboxPolicy, request: &PrepareInput) -> Result<Plan, SandboxError> {
+    match policy.policy_preset.as_str() {
+        "none" => Plan::with_policy(policy, request, &helper(), PolicyMode::PolicyOnly),
+        _ => Plan::of(policy, request, &helper()),
+    }
 }
 
 /// A policy for `mode` with the backend as its one writable root and HOME set.
@@ -530,6 +540,7 @@ fn mounts() -> Mounts {
             },
         ],
         ancestor_hidden: Vec::new(),
+        session_tmp_parent: None,
         reads: None,
         resolv: Some((
             "/run/systemd/resolve/resolv.conf".to_string(),
@@ -1191,7 +1202,7 @@ impl Tree {
             agent_home: self.path("a"),
             ..Default::default()
         };
-        Plan::of(&policy, &request, &helper()).expect("the tree's policy plans")
+        plan_by_preset(&policy, &request).expect("the tree's policy plans")
     }
 }
 
@@ -2004,14 +2015,17 @@ fn one_walk_finds_what_a_walk_per_search_found_in_the_same_order() {
         Search {
             patterns: &dot_git,
             exceptions: &[],
+            skip_git_inert: true,
         },
         Search {
             patterns: &hides,
             exceptions: &exceptions,
+            skip_git_inert: true,
         },
         Search {
             patterns: &freezes,
             exceptions: &[],
+            skip_git_inert: true,
         },
     ];
     let [git, hid, froze] = walk(&searches, &[(p.as_str(), 0b111), (x.as_str(), 0b010)]);
@@ -3227,6 +3241,7 @@ fn a_budget_of_nothing_fails_closed_even_on_an_empty_folder() {
     let searches = [Search {
         patterns: &patterns,
         exceptions: &[],
+        skip_git_inert: true,
     }];
     let tops = [(e.as_str(), 0b1)];
     let budget = WalkBudget {
@@ -3660,4 +3675,774 @@ fn disjoint_cache_root_skips_workspace_globs_while_keeping_hooks_credentials_and
         None,
         "cache_root behind a symlink ancestor under HOME must fail closed"
     );
+}
+
+// ── The per-call mode and operator provenance ───────────────────────────────
+
+/// The plan `launch` carries.
+fn carried(launch: Result<crate::PreparedLaunch, SandboxError>) -> Plan {
+    Plan::parse(&launch.expect("prepared").argv_prefix[3]).expect("the word is a plan")
+}
+
+fn invalid(result: Result<impl std::fmt::Debug, SandboxError>, field: &str) {
+    let error = result.expect_err(field);
+    assert_eq!(error.kind, Refusal::InvalidArgument, "{error}");
+    assert_eq!(error.field.as_deref(), Some(field), "{error}");
+}
+
+#[test]
+fn one_provider_alternates_modes_and_only_host_mode_protects_the_host_s_paths() {
+    let t = Tree::new(&["p/.git", "h/.ssh", "a", "cache", "tmp"]);
+    let mut p = policy("none");
+    p.writable_roots = vec![t.path("p")];
+    p.env.insert("HOME".to_string(), t.path("h"));
+    p.env.insert("TMPDIR".to_string(), t.path("tmp"));
+    p.cache_root = t.path("cache");
+    p.read_denies = strings(&["**/.env"]);
+    p.write_denies = strings(&["**/.git", "**/vendor"]);
+    let bare = PrepareInput {
+        policy: Some(p),
+        backend_root: t.path("p"),
+        ..Default::default()
+    };
+    let full = PrepareInput {
+        git_dir: t.path("p/.git"),
+        git_common_dir: t.path("p/.git"),
+        hooks_dir: t.path("p/.git/hooks"),
+        agent_home: t.path("a"),
+        ..bare.clone()
+    };
+    let rules = PolicyRules::bundled().unwrap();
+    let provider = Bwrap::new().with_helper(helper());
+    for _ in 0..2 {
+        for request in [&bare, &full] {
+            let plan = carried(provider.prepare_with_policy(request, PolicyMode::PolicyOnly));
+            assert!(!plan.host_mode);
+            assert_eq!(plan.hidden, ["**/.env"]);
+            assert_eq!(plan.frozen, ["**/.git", "**/vendor"]);
+            assert_eq!(plan.roots, [t.path("p"), t.path("tmp"), t.path("cache")]);
+            assert!(plan.git.is_empty() && plan.agent_home.is_empty());
+            assert_eq!((&plan.tmpdir, &plan.cache_root), (&None, &None));
+            let m = Mounts::find(&plan);
+            assert_eq!(m.frozen, [t.path("p/.git")], "the policy's own deny holds");
+            assert!(m.hidden.is_empty() && m.git.is_empty(), "{m:?}");
+            assert!(m.ancestor_hidden.is_empty(), "{m:?}");
+            assert!(
+                !(m.absent_frozen.iter()).any(|c| c.path.contains("/.git")),
+                "no hooks placeholder: {:?}",
+                m.absent_frozen
+            );
+        }
+        let plan = carried(provider.prepare_with_policy(&full, PolicyMode::Host(rules)));
+        assert!(plan.host_mode);
+        assert_eq!(plan, carried(provider.prepare(&full)));
+        assert_eq!(plan.hidden, ["**/.env", &t.path("h/.ssh"), &t.path("a")]);
+        assert_eq!(plan.git, [t.path("p/.git")]);
+        assert_eq!(plan.cache_root, Some(t.path("cache")));
+        let m = Mounts::find(&plan);
+        assert!(m.frozen.is_empty() && m.git == [t.path("p/.git")], "{m:?}");
+        assert!(
+            m.absent_frozen
+                .contains(&absent(&t.path("p/.git/hooks"), true))
+        );
+        let error = provider
+            .prepare_with_policy(&bare, PolicyMode::Host(rules))
+            .expect_err("host mode needs the host's paths");
+        assert_eq!(error.kind, Refusal::Unavailable);
+    }
+
+    // A plan written before modes existed is a host one.
+    let mut word: Value =
+        serde_json::from_str(&carried(provider.prepare(&full)).word()).expect("JSON");
+    word.as_object_mut().unwrap().remove("host_mode");
+    assert!(Plan::parse(&word.to_string()).unwrap().host_mode);
+}
+
+#[test]
+fn a_preset_never_picks_the_mode_and_an_unknown_or_conflicting_one_is_refused() {
+    let provider = Bwrap::new().with_helper(helper());
+    let rules = PolicyRules::empty();
+    let modes = [PolicyMode::PolicyOnly, PolicyMode::Host(&rules)];
+    let with = |preset: &str| {
+        let mut p = policy("none");
+        p.policy_preset = preset.to_string();
+        request(&p)
+    };
+    for preset in ["", "host", "none"] {
+        let asked = with(preset);
+        let legacy = provider.prepare(&asked);
+        let planned = Plan::of(&policy_of(&asked), &asked, &helper());
+        if preset == "none" {
+            // A caller that names no mode keeps the host's protections, or is refused.
+            invalid(legacy, "policy.policy_preset");
+            invalid(planned, "policy.policy_preset");
+            let own_rules = provider.clone().with_rules(rules.clone());
+            invalid(own_rules.prepare(&asked), "policy.policy_preset");
+        } else {
+            assert!(carried(legacy).host_mode, "{preset:?}");
+            assert!(planned.unwrap().host_mode, "{preset:?}");
+        }
+        let [only, hosted] = modes.map(|mode| provider.prepare_with_policy(&with(preset), mode));
+        if preset == "host" {
+            invalid(only, "policy.policy_preset");
+        } else {
+            assert!(!carried(only).host_mode);
+        }
+        if preset == "none" {
+            invalid(hosted, "policy.policy_preset");
+        } else {
+            assert!(carried(hosted).host_mode);
+        }
+    }
+    for unknown in ["strict", "NONE"] {
+        invalid(provider.prepare(&with(unknown)), "policy.policy_preset");
+        invalid(
+            Plan::of(&policy_of(&with(unknown)), &with(unknown), &helper()),
+            "policy.policy_preset",
+        );
+        for mode in modes {
+            invalid(
+                provider.prepare_with_policy(&with(unknown), mode),
+                "policy.policy_preset",
+            );
+        }
+    }
+}
+
+fn policy_of(request: &PrepareInput) -> SandboxPolicy {
+    request.policy.clone().expect("a policy")
+}
+
+#[test]
+fn an_operator_s_git_deny_is_never_stripped_and_holds_without_the_general_lists() {
+    let t = Tree::new(&["p/.git/hooks", "p/sub/.git", "h", "a"]);
+    let git = t.path("p/.git");
+    for (spec, nested) in [
+        ("**/.git".to_string(), true),
+        (git.clone(), false),
+        (format!("{git}/**"), false),
+    ] {
+        for listed in [false, true] {
+            let plan = t.plan(|p| {
+                p.operator_write_denies = vec![spec.clone()];
+                if listed {
+                    p.write_denies = strings(&["**/.git", &git]);
+                }
+            });
+            assert_eq!(plan.operator_frozen, std::slice::from_ref(&spec));
+            assert_eq!(plan.frozen.contains(&git), listed, "{:?}", plan.frozen);
+            let m = Mounts::find(&plan);
+            assert!(m.frozen.contains(&git), "{spec}: {:?}", m.frozen);
+            assert_eq!(m.frozen.contains(&t.path("p/sub/.git")), nested, "{spec}");
+        }
+    }
+    for field in [
+        "policy.operator_read_denies",
+        "policy.operator_write_denies",
+    ] {
+        let mut p = policy("none");
+        let list = match field {
+            "policy.operator_read_denies" => &mut p.operator_read_denies,
+            _ => &mut p.operator_write_denies,
+        };
+        list.push("relative".to_string());
+        invalid(Plan::of(&p, &request(&p), &helper()), field);
+    }
+}
+
+#[test]
+fn an_operator_s_deny_over_the_agent_s_home_closes_its_worktrees() {
+    let t = Tree::new(&["p", "h", "a/auth", "a/worktree/r/wt1", "a/worktree/r/wt2"]);
+    let (home, wt) = (t.path("a"), t.path("a/worktree/r/wt1"));
+    let name = home.rsplit('/').next().unwrap();
+    let top = t.path("p").trim_end_matches("/p").to_string();
+    let open = Mounts::find(&t.plan_in("a/worktree/r/wt1", |_| {}));
+    assert_eq!(open.ancestor_hidden, std::slice::from_ref(&home));
+    for deny in [
+        home.clone(),
+        format!("{home}/**"),
+        top.clone(),
+        format!("{top}/?/**"),
+        format!("**/{name}/**"),
+    ] {
+        for read in [true, false] {
+            let plan = t.plan_in("a/worktree/r/wt1", |p| match read {
+                true => p.operator_read_denies = vec![deny.clone()],
+                false => p.operator_write_denies = vec![deny.clone()],
+            });
+            assert!(plan.agent_home.is_empty(), "{deny}, read {read}");
+            let m = Mounts::find(&plan);
+            assert!(m.ancestor_hidden.is_empty(), "{deny}: {m:?}");
+            assert!(
+                m.hidden.iter().any(|c| below(&wt, &c.path)),
+                "{deny}: {m:?}"
+            );
+        }
+    }
+    // The spawn sees through a link the plan can't, and a deny on the worktree itself closes the home too.
+    t.link(&home, "alias");
+    for deny in [t.path("alias"), wt.clone()] {
+        let m = Mounts::find(&t.plan_in("a/worktree/r/wt1", |p| {
+            p.operator_write_denies = vec![deny.clone()];
+        }));
+        assert!(m.ancestor_hidden.is_empty(), "{deny}: {m:?}");
+    }
+    // In policy-only mode the home is a folder like any other: nothing hides it, nor a sibling worktree.
+    let m = Mounts::find(&t.plan_in("a/worktree/r/wt1", |p| p.policy_preset = "none".into()));
+    assert!(m.ancestor_hidden.is_empty() && m.hidden.is_empty(), "{m:?}");
+    assert_eq!(m.roots, [wt]);
+}
+
+/// The roots `m` leaves writable.
+fn open_roots(m: &Mounts) -> Vec<String> {
+    let shut = |root: &&String| {
+        let over = |path: &String| path == *root || below(root, path);
+        m.frozen.iter().any(over) || m.hidden.iter().any(|c| c.folder && over(&c.path))
+    };
+    m.roots.iter().filter(|root| !shut(root)).cloned().collect()
+}
+
+#[test]
+fn a_deny_above_a_root_covers_the_root() {
+    let t = Tree::new(&["p", "h", "a", "w/p/in/.git", "x/locked/sub"]);
+    t.write("w/p/AGENTS.md");
+    t.link(&t.path("x/locked"), "named");
+    let (p, wp, sub) = (t.path("p"), t.path("w/p"), t.path("x/locked/sub"));
+    let agents = t.path("w/p/AGENTS.md");
+    let (w, x) = (t.path("w"), t.path("x"));
+    let cases = [
+        (w.clone(), &wp),
+        (format!("{w}/**"), &wp),
+        (wp.clone(), &wp),
+        ("**/w/p".to_string(), &wp),
+        ("**/locked".to_string(), &sub),
+        ("**/locked/**".to_string(), &sub),
+        ("**/l?cked/*".to_string(), &sub),
+        ("**/sub".to_string(), &sub),
+        ("**/named/**".to_string(), &sub),
+        (t.path("named"), &sub),
+        (format!("{x}/**/sub"), &sub),
+    ];
+    for preset in ["host", "none"] {
+        let find = |list: usize, deny: &str| {
+            Mounts::find(&t.plan(|policy| {
+                policy.policy_preset = preset.to_string();
+                policy
+                    .writable_roots
+                    .extend([wp.clone(), t.path("named/sub")]);
+                if preset == "host" {
+                    policy.write_exceptions = vec![agents.clone()];
+                }
+                let lists = [
+                    &mut policy.operator_write_denies,
+                    &mut policy.write_denies,
+                    &mut policy.operator_read_denies,
+                    &mut policy.read_denies,
+                ];
+                lists.into_iter().nth(list).unwrap().push(deny.to_string());
+            }))
+        };
+        let twin = find(0, "**/unrelated");
+        assert_eq!(open_roots(&twin), [p.clone(), wp.clone(), sub.clone()]);
+        assert_eq!(twin.write_exceptions.len(), usize::from(preset == "host"));
+        for (deny, shut) in &cases {
+            for list in 0..4 {
+                let what = format!("{preset}, list {list}, {deny}");
+                let m = find(list, deny);
+                let open = [&p, &wp, &sub].into_iter().filter(|root| root != shut);
+                assert_eq!(open_roots(&m), open.cloned().collect::<Vec<_>>(), "{what}");
+                let writes = list < 2;
+                assert_eq!(m.frozen.contains(shut), writes, "{what}: {m:?}");
+                if *shut == &wp {
+                    assert!(m.write_exceptions.is_empty(), "{what}: {m:?}");
+                    assert!(m.write_rebinds.is_empty(), "{what}: {m:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_deny_above_the_cache_the_session_s_temp_folder_or_a_worktree_covers_it() {
+    // The cache root skips the policy's own patterns, and never an operator's or an absolute one.
+    let t = Tree::new(&["p", "h", "a", "x/.vscode/cache", "b/s/own", "b/s/sib"]);
+    let cache = t.path("x/.vscode/cache");
+    for (operator, deny, open) in [
+        (false, "**/.vscode/**".to_string(), true),
+        (false, t.path("x"), false),
+        (true, "**/.vscode/**".to_string(), false),
+    ] {
+        let m = Mounts::find(&t.plan(|p| {
+            p.cache_root = cache.clone();
+            let list = match operator {
+                true => &mut p.operator_write_denies,
+                false => &mut p.write_denies,
+            };
+            list.push(deny.clone());
+        }));
+        assert_eq!(m.cache_root.as_ref(), Some(&cache), "{deny}");
+        assert_eq!(!m.frozen.contains(&cache), open, "{deny}: {m:?}");
+    }
+
+    // The session's own temp folder is read-only in the mask, which stays.
+    let (parent, own) = (t.path("b/s"), t.path("b/s/own"));
+    for preset in ["host", "none"] {
+        for deny in [t.path("b"), format!("{}/**", t.path("b")), "**/s/**".into()] {
+            let plan = t.plan(|p| {
+                p.policy_preset = preset.to_string();
+                p.env.insert("TMPDIR".into(), own.clone());
+                p.session_tmp_parent = parent.clone();
+                p.operator_write_denies = vec![deny.clone()];
+            });
+            let m = Mounts::find(&plan);
+            assert_eq!(m.frozen, std::slice::from_ref(&own), "{preset}, {deny}");
+            assert_eq!(m.session_tmp_parent, Some((parent.clone(), own.clone())));
+            let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
+            let order = [
+                at(&argv, &["--tmpfs", &parent]),
+                at(&argv, &["--ro-bind", &own, &own]),
+                at(&argv, &["--remount-ro", &parent]),
+            ];
+            assert!(order.is_sorted(), "{order:?} in {argv:?}");
+        }
+    }
+
+    // The agent's own home is carved open for a worktree, but no deny between the two is.
+    let t = Tree::new(&["h/.local/share/toshi/agent/worktree/r/wt1"]);
+    let home = t.path("h/.local/share/toshi/agent");
+    let wt = format!("{home}/worktree/r/wt1");
+    let find = |operator: bool, deny: String| {
+        let mut p = policy("none");
+        p.writable_roots = vec![wt.clone()];
+        p.env.insert("HOME".to_string(), t.path("h"));
+        p.write_denies = vec![format!("{home}/**")];
+        match operator {
+            true => p.operator_write_denies.push(deny),
+            false => p.write_denies.push(deny),
+        }
+        let request = PrepareInput {
+            backend_root: wt.clone(),
+            agent_home: home.clone(),
+            ..request(&p)
+        };
+        Mounts::find(&Plan::of(&p, &request, &helper()).expect("a plan"))
+    };
+    let open = find(false, "**/unrelated".into());
+    assert_eq!(open.ancestor_hidden, std::slice::from_ref(&home));
+    assert_eq!(open_roots(&open), std::slice::from_ref(&wt), "{open:?}");
+    for operator in [false, true] {
+        for deny in [format!("{home}/worktree/**"), "**/r/**".to_string()] {
+            let m = find(operator, deny.clone());
+            assert!(open_roots(&m).is_empty(), "{operator}, {deny}: {m:?}");
+        }
+    }
+}
+
+#[test]
+fn no_exception_reopens_an_operator_s_deny() {
+    let t = Tree::new(&["p", "h", "a"]);
+    for file in ["p/.env", "p/.env.example", "p/AGENTS.md", "p/key"] {
+        t.write(file);
+    }
+    let (example, agents) = (t.path("p/.env.example"), t.path("p/AGENTS.md"));
+    let lists = |p: &mut SandboxPolicy| {
+        p.read_denies = strings(&["**/.env", "**/.env.*"]);
+        p.read_exceptions = strings(&["**/.env.example"]);
+        p.write_denies = strings(&["**/AGENTS.md"]);
+        p.write_exceptions = vec![agents.clone()];
+    };
+    for (deny, reopened) in [("**/.env*", false), ("**/key", true)] {
+        let m = Mounts::find(&t.plan(|p| {
+            lists(p);
+            p.operator_read_denies = strings(&[deny]);
+        }));
+        assert!(paths(&m.hidden).contains(&t.path("p/.env")));
+        assert_eq!(!paths(&m.hidden).contains(&example), reopened, "{deny}");
+        assert_eq!(m.write_exceptions, std::slice::from_ref(&agents), "{deny}");
+    }
+    for (read, deny) in [
+        (false, "**/AGENTS.md".to_string()),
+        (false, "**/AGENTS.m?".to_string()),
+        (false, agents.clone()),
+        (true, "**/AGENTS.md".to_string()),
+    ] {
+        let plan = t.plan(|p| {
+            lists(p);
+            match read {
+                true => p.operator_read_denies = vec![deny.clone()],
+                false => p.operator_write_denies = vec![deny.clone()],
+            }
+        });
+        assert!(plan.write_exceptions.is_empty(), "{deny}: {plan:?}");
+        // Nor does the spawn grant one a plan lets through.
+        let forced = Plan {
+            write_exceptions: vec![agents.clone()],
+            write_rules: Some(PolicyRules::bundled().unwrap().clone()),
+            ..plan
+        };
+        let m = Mounts::find(&forced);
+        assert!(m.write_exceptions.is_empty(), "{deny}: {m:?}");
+        let held = m.frozen.contains(&agents) || paths(&m.hidden).contains(&agents);
+        assert!(held, "{deny}: {m:?}");
+    }
+    // A missing file an operator denied gets its placeholder whatever is excepted.
+    std::fs::remove_file(&agents).unwrap();
+    let m = Mounts::find(&t.plan(|p| {
+        lists(p);
+        p.operator_write_denies = strings(&["**/AGENTS.md"]);
+    }));
+    assert!(m.absent_frozen.contains(&absent(&agents, false)), "{m:?}");
+}
+
+#[test]
+fn a_write_exception_no_instruction_rule_proves_is_refused_or_dropped() {
+    let provider = Bwrap::new().with_helper(helper());
+    let mut p = policy("none");
+    p.write_exceptions = strings(&["/work/repo/AGENTS.md", "/work/repo/src/main.rs"]);
+    let empty = PolicyRules::empty();
+    for mode in [PolicyMode::PolicyOnly, PolicyMode::Host(&empty)] {
+        invalid(
+            provider.prepare_with_policy(&request(&p), mode),
+            "policy.write_exceptions",
+        );
+    }
+    let plan = carried(provider.prepare(&request(&p)));
+    assert_eq!(plan.write_exceptions, ["/work/repo/AGENTS.md"]);
+    assert!(plan.write_rules.is_some());
+
+    // At the spawn, a plan that carries no rules or isn't a host one grants none.
+    let t = Tree::new(&["p", "h", "a"]);
+    t.write("p/AGENTS.md");
+    let plan = t.plan(|p| p.write_exceptions = vec![t.path("p/AGENTS.md")]);
+    assert_eq!(Mounts::find(&plan).write_exceptions.len(), 1);
+    for stripped in [
+        Plan {
+            write_rules: None,
+            ..plan.clone()
+        },
+        Plan {
+            host_mode: false,
+            ..plan.clone()
+        },
+    ] {
+        assert!(Mounts::find(&stripped).write_exceptions.is_empty());
+    }
+}
+
+#[test]
+fn a_deny_aimed_inside_a_git_folder_is_found_where_git_keeps_things_inert() {
+    let t = Tree::new(&["p/.git/hooks", "p/.git/objects/ab", "p/.git/info", "h", "a"]);
+    for file in [
+        "p/.git/objects/ab/secret",
+        "p/.git/info/exclude",
+        "p/.git/objects/ab/.env",
+    ] {
+        t.write(file);
+    }
+    let (object, info) = ("**/.git/objects/ab/secret", "**/info/exclude");
+    for preset in ["host", "none"] {
+        for operator in [false, true] {
+            let m = Mounts::find(&t.plan(|p| {
+                p.policy_preset = preset.to_string();
+                let (reads, writes) = match operator {
+                    true => (&mut p.operator_read_denies, &mut p.operator_write_denies),
+                    false => (&mut p.read_denies, &mut p.write_denies),
+                };
+                *reads = strings(&[object]);
+                *writes = strings(&[info]);
+            }));
+            assert!(
+                paths(&m.hidden).contains(&t.path("p/.git/objects/ab/secret"))
+                    && m.frozen.contains(&t.path("p/.git/info/exclude")),
+                "{preset}, operator {operator}: {m:?}"
+            );
+        }
+        // A pattern that names nothing of git's skips them in host mode alone.
+        let m = Mounts::find(&t.plan(|p| {
+            p.policy_preset = preset.to_string();
+            p.read_denies = strings(&["**/.env"]);
+        }));
+        let found = paths(&m.hidden).contains(&t.path("p/.git/objects/ab/.env"));
+        assert_eq!(found, preset == "none", "{preset}: {m:?}");
+    }
+
+    // The bundled lists alone don't send the walk into an object store.
+    for n in 0..300 {
+        t.write(&format!("p/.git/objects/ab/{n}"));
+    }
+    let budget = WalkBudget {
+        max_entries: 100,
+        ..WalkBudget::unlimited()
+    };
+    let bundled = |more: &[&str]| {
+        t.plan(|p| {
+            let rules = PolicyRules::bundled().unwrap();
+            p.read_denies.clone_from(&rules.credential_paths);
+            p.write_denies.clone_from(&rules.protected_paths);
+            p.write_denies.extend_from_slice(&rules.instruction_paths);
+            p.write_denies.extend(strings(more));
+        })
+    };
+    let find = |plan: &Plan| Mounts::find_with_budget(plan, &budget, &mut || false);
+    let m = find(&bundled(&[])).expect("the object store isn't walked");
+    assert!(m.frozen.contains(&t.path("p/.git/info")), "{:?}", m.frozen);
+    assert!(
+        find(&bundled(&[object])).is_err(),
+        "a deny in it is looked for"
+    );
+}
+
+#[test]
+fn an_operator_s_write_deny_holds_in_the_cache_root_and_in_a_disposable_repository() {
+    let t = Tree::new(&["p", "h", "a", "cache/pkg", "tmp/repo/.git/worktrees/w"]);
+    for file in [
+        "cache/pkg/AGENTS.md",
+        "tmp/repo/.git/config",
+        "tmp/repo/.git/worktrees/w/gitdir",
+    ] {
+        t.write(file);
+    }
+    let denies = strings(&["**/AGENTS.md", "**/.git/config", "**/.git/**/gitdir"]);
+    let find = |operator: bool| {
+        Mounts::find(&t.plan(|p| {
+            p.cache_root = t.path("cache");
+            p.env.insert("TMPDIR".into(), t.path("tmp"));
+            p.write_denies.clone_from(&denies);
+            if operator {
+                p.operator_write_denies.clone_from(&denies);
+            }
+        }))
+    };
+    for operator in [false, true] {
+        let m = find(operator);
+        assert_eq!(m.cache_root, Some(t.path("cache")), "{m:?}");
+        assert_eq!(m.tmpdir, Some(t.path("tmp")), "{m:?}");
+        for file in [
+            "cache/pkg/AGENTS.md",
+            "tmp/repo/.git/config",
+            "tmp/repo/.git/worktrees/w/gitdir",
+        ] {
+            let frozen = m.frozen.contains(&t.path(file));
+            assert_eq!(frozen, operator, "{file}: {:?}", m.frozen);
+        }
+        let placeholder = absent(&t.path("cache/AGENTS.md"), false);
+        assert_eq!(m.absent_frozen.contains(&placeholder), operator);
+        assert!(
+            m.absent_frozen
+                .contains(&absent(&t.path("tmp/repo/.git/hooks"), true)),
+            "{m:?}"
+        );
+    }
+}
+
+// ── The session's own temp folder beside other sessions' ────────────────────
+
+#[test]
+fn a_session_temp_parent_is_the_folder_right_over_tmpdir_and_masks_nothing_the_box_needs() {
+    let plan_for = |parent: &str, tmp: Option<&str>, preset: &str| {
+        let mut p = policy("none");
+        p.policy_preset = preset.to_string();
+        p.session_tmp_parent = parent.to_string();
+        if let Some(tmp) = tmp {
+            p.env.insert("TMPDIR".to_string(), tmp.to_string());
+        }
+        plan_by_preset(&p, &request(&p))
+    };
+    for preset in ["host", "none"] {
+        let plan = plan_for("/var/tmp/s/", Some("/var/tmp/s/one"), preset).unwrap();
+        assert_eq!(plan.session_tmp_parent.as_deref(), Some("/var/tmp/s"));
+        assert_eq!(plan.session_tmpdir.as_deref(), Some("/var/tmp/s/one"));
+        for (parent, tmp) in [
+            ("var/tmp/s", Some("/var/tmp/s/one")),
+            ("~/s", Some("/h/ada/s/one")),
+            ("/var/tmp/x/../s", Some("/var/tmp/s/one")),
+            ("/var/tmp/s\0", Some("/var/tmp/s/one")),
+            ("/var/tmp/*", Some("/var/tmp/*/one")),
+            ("/", Some("/one")),
+            ("/tmp", Some("/tmp/one")),
+            ("/var/tmp", Some("/var/tmp/one")),
+            ("/var/tmp/s", None),
+            ("/var/tmp/s", Some("/var/tmp/s/one/two")),
+            ("/var/tmp/s", Some("/var/tmp/other/one")),
+            ("/var/tmp/s", Some("/var/tmp/s")),
+            (HOME, Some("/h/ada/one")),
+            ("/h", Some("/h/one")),
+            ("/work", Some("/work/one")),
+            (BACKEND, Some("/work/repo/one")),
+            ("/work/repo/tmp", Some("/work/repo/tmp/one")),
+        ] {
+            invalid(plan_for(parent, tmp, preset), "policy.session_tmp_parent");
+        }
+    }
+    let plain = plan_for("", Some("/var/tmp/s/one"), "host").unwrap();
+    assert_eq!(
+        (plain.session_tmp_parent, plain.session_tmpdir),
+        (None, None)
+    );
+}
+
+/// A tree whose broad root `b` holds the folder of session temp folders `b/s`, and a plan over it.
+fn sessions(t: &Tree, edit: impl FnOnce(&mut SandboxPolicy)) -> Plan {
+    t.plan(|p| {
+        p.writable_roots.push(t.path("b"));
+        p.env.insert("TMPDIR".into(), t.path("b/s/own"));
+        p.session_tmp_parent = t.path("b/s");
+        edit(p);
+    })
+}
+
+#[test]
+fn only_the_session_s_own_temp_folder_is_mounted_over_the_masked_parent() {
+    let t = Tree::new(&["p", "h", "a", "b/s/own/repo/.git", "b/s/sib/repo/.git"]);
+    for file in [
+        "b/.env",
+        "b/s/own/.env",
+        "b/s/sib/.env",
+        "b/s/sib/AGENTS.md",
+    ] {
+        t.write(file);
+    }
+    let (parent, own, sib) = (t.path("b/s"), t.path("b/s/own"), t.path("b/s/sib"));
+    for preset in ["host", "none"] {
+        let plan = sessions(&t, |p| {
+            p.policy_preset = preset.to_string();
+            p.writable_roots.extend([sib.clone(), parent.clone()]);
+            p.read_denies = vec!["**/.env".to_string(), format!("{sib}/AGENTS.md")];
+            p.write_denies = vec!["**/AGENTS.md".to_string(), format!("{sib}/new")];
+            p.strict_reads = true;
+            p.read_allows = vec![sib.clone(), parent.clone()];
+        });
+        let m = Mounts::find(&plan);
+        assert_eq!(m.roots, [t.path("p"), t.path("b"), own.clone()], "{preset}");
+        assert_eq!(m.session_tmp_parent, Some((parent.clone(), own.clone())));
+        assert!(paths(&m.hidden).contains(&t.path("b/s/own/.env")), "{m:?}");
+        assert!(paths(&m.hidden).contains(&t.path("b/.env")), "{m:?}");
+        let mounted = (m.git.iter().chain(&m.frozen))
+            .chain(m.hidden.iter().chain(&m.absent_frozen).map(|c| &c.path));
+        for path in mounted {
+            assert!(path != &sib && !below(path, &sib), "{preset}: {path}");
+        }
+        let hooks = absent(&t.path("b/s/own/repo/.git/hooks"), true);
+        assert_eq!(m.absent_frozen.contains(&hooks), preset == "host");
+        let reads = m.reads.clone().expect("strict reads");
+        assert!(reads.contains(&own) && !reads.contains(&parent) && !reads.contains(&sib));
+
+        let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
+        let order = [
+            at(&argv, &["--bind", &t.path("b"), &t.path("b")]),
+            at(&argv, &["--perms", "700", "--tmpfs", &parent]),
+            at(&argv, &["--bind", &own, &own]),
+            at(&argv, &["--ro-bind", "/dev/null", &t.path("b/s/own/.env")]),
+            at(&argv, &["--chmod", "111", &parent, "--remount-ro", &parent]),
+        ];
+        assert!(order.is_sorted(), "{order:?} in {argv:?}");
+        assert_eq!(argv.iter().filter(|word| **word == own).count(), 2);
+    }
+
+    // The broad root's walk stays out of the masked folder, whatever other sessions keep there.
+    for n in 0..300 {
+        t.write(&format!("b/s/sib/{n}"));
+    }
+    let budget = WalkBudget {
+        max_entries: 100,
+        ..WalkBudget::unlimited()
+    };
+    let plan = sessions(&t, |p| p.read_denies = strings(&["**/.env"]));
+    let m = Mounts::find_with_budget(&plan, &budget, &mut || false).expect("siblings aren't read");
+    assert!(paths(&m.hidden).contains(&t.path("b/s/own/.env")));
+}
+
+#[test]
+fn a_mount_over_the_masked_parent_goes_down_before_it_or_replaces_it() {
+    let t = Tree::new(&["p", "h", "a", "b/s/own/repo/.git", "b/s/sib"]);
+    t.write("b/s/own/repo/.git/config");
+    let (parent, own, broad) = (t.path("b/s"), t.path("b/s/own"), t.path("b"));
+    // A frozen folder's bind would show the siblings again, and what it holds stays read-only.
+    for frozen in [&broad, &parent] {
+        let plan = sessions(&t, |p| p.operator_write_denies = vec![frozen.clone()]);
+        let m = Mounts::find(&plan);
+        let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
+        let order = [
+            at(&argv, &["--ro-bind", frozen, frozen]),
+            at(&argv, &["--tmpfs", &parent]),
+            at(&argv, &["--ro-bind", &own, &own]),
+        ];
+        assert!(order.is_sorted(), "{order:?} in {argv:?}");
+        let binds = argv.windows(2).filter(|w| w[0] == "--bind");
+        for bind in binds {
+            assert!(!below(&bind[1], &parent), "{bind:?}");
+        }
+        assert_eq!(argv.iter().filter(|word| *word == frozen).count(), {
+            // Its two words, the broad root's bind, and the mask and seal over the parent.
+            if frozen == &broad { 4 } else { 5 }
+        });
+    }
+    // A hidden folder over them all needs no mask, and leaves nothing to seal.
+    let plan = sessions(&t, |p| p.operator_read_denies = vec![broad.clone()]);
+    let m = Mounts::find(&plan);
+    assert_eq!(m.session_tmp_parent, None);
+    let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
+    at(&argv, &["--perms", "000", "--tmpfs", &broad]);
+    assert!(!argv.iter().any(|word| word == "--remount-ro"), "{argv:?}");
+
+    // Inside the agent's own home, the parent is made in the home's tmpfs and sealed before it.
+    let t = Tree::new(&["h", "a/worktree/r/wt1", "a/tmp/s/own", "a/tmp/s/sib"]);
+    let plan = t.plan_in("a/worktree/r/wt1", |p| {
+        p.env.insert("TMPDIR".into(), t.path("a/tmp/s/own"));
+        p.session_tmp_parent = t.path("a/tmp/s");
+    });
+    let m = Mounts::find(&plan);
+    assert_eq!(m.ancestor_hidden, [t.path("a")]);
+    let argv = bwrap_args(&plan, &m, "/usr/bin/bwrap", &private());
+    let order = [
+        at(&argv, &["--tmpfs", &t.path("a")]),
+        at(&argv, &["--dir", &t.path("a/tmp")]),
+        at(&argv, &["--tmpfs", &t.path("a/tmp/s")]),
+        at(&argv, &["--remount-ro", &t.path("a/tmp/s")]),
+        at(&argv, &["--chmod", "111", &t.path("a/tmp")]),
+        at(&argv, &["--remount-ro", &t.path("a")]),
+    ];
+    assert!(order.is_sorted(), "{order:?} in {argv:?}");
+    assert!(!argv.windows(2).any(|w| w == ["--dir", &t.path("a/tmp/s")]));
+}
+
+#[test]
+fn a_session_temp_folder_that_moved_or_is_a_link_stops_the_spawn() {
+    let t = Tree::new(&["p/in", "h", "a", "b/s/own", "b/s/sib", "o/own"]);
+    t.write("b/s/file");
+    t.link(&t.path("b/s"), "b/linked");
+    t.link(&t.path("b/s/sib"), "b/s/to-sibling");
+    t.link(&t.path("o/own"), "b/s/outside");
+    let find = |parent: &str, own: &str| {
+        let plan = Plan {
+            session_tmp_parent: Some(t.path(parent)),
+            session_tmpdir: Some(t.path(own)),
+            ..sessions(&t, |_| {})
+        };
+        Mounts::find_with_budget(&plan, &WalkBudget::unlimited(), &mut || false)
+    };
+    assert!(find("b/s", "b/s/own").is_ok());
+    for (parent, own) in [
+        ("b/linked", "b/linked/own"),
+        ("b/s", "b/s/to-sibling"),
+        ("b/s", "b/s/outside"),
+        ("b/s", "b/s/file"),
+        ("b/s", "b/s/missing"),
+        ("b/missing", "b/missing/own"),
+        ("b/s", "o/own"),
+        ("p", "p/in"),
+        ("", "h"),
+    ] {
+        let error = find(parent, own).expect_err(own);
+        assert!(
+            matches!(error, WalkError::InvalidSessionTmpParent(_)),
+            "{parent}, {own}: {error}"
+        );
+    }
+    let half = Plan {
+        session_tmpdir: None,
+        ..sessions(&t, |_| {})
+    };
+    let error = Mounts::find_with_budget(&half, &WalkBudget::unlimited(), &mut || false);
+    assert!(matches!(error, Err(WalkError::InvalidSessionTmpParent(_))));
 }

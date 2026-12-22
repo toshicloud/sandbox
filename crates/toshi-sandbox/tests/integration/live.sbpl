@@ -86,6 +86,9 @@
 (deny file-write* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_PROTECTED}}"))
 ;(allow file-write* (require-all (regex (param "TMPDIR_REGEX")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))
 ;(allow file-write* (require-all (subpath (param "CACHE_ROOT")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))
+;(deny file-read* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write-unlink (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_WRITE_DENIED}}"))
 
 ;; Network
 (allow network-outbound (remote ip "*:*"))

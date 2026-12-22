@@ -6,6 +6,29 @@ pub(crate) fn is_glob(text: &str) -> bool {
     text.contains(['*', '?'])
 }
 
+/// Whether an entry of `specs` covers the absolute `path` as its mount would: it matches the path or a folder that
+/// holds it. An entry is absolute or starts with `**/`.
+pub(crate) fn covers(specs: &[String], path: &str) -> bool {
+    let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+    specs.iter().any(|spec| {
+        let (rest, anywhere) = match spec.strip_prefix("**/") {
+            Some(rest) => (rest, true),
+            None => (spec.as_str(), false),
+        };
+        let pattern: Vec<Name> = rest
+            .strip_suffix("/**")
+            .unwrap_or(rest)
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .map(Name::of)
+            .collect();
+        (0..=names.len()).any(|end| {
+            let starts = if anywhere { end } else { 0 };
+            (0..=starts).any(|start| whole(&pattern, &names[start..end]))
+        })
+    })
+}
+
 /// A `**/` pattern, as the names the walk compares with a path relative to the folder it walks.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +37,6 @@ pub(crate) struct Walked {
 }
 
 /// One name of a walked pattern, sorted once so the walk compares a literal name without the glob matcher.
-#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Name {
     /// `**`: any run of names, none included.
@@ -25,7 +47,6 @@ enum Name {
     Glob(String),
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl Name {
     fn of(name: &str) -> Name {
         match name {
@@ -75,7 +96,6 @@ impl Walked {
 }
 
 /// Whether `names` match all of `path`.
-#[cfg(any(target_os = "linux", test))]
 fn whole<S: AsRef<str>>(names: &[Name], path: &[S]) -> bool {
     match names.split_first() {
         None => path.is_empty(),
@@ -88,7 +108,6 @@ fn whole<S: AsRef<str>>(names: &[Name], path: &[S]) -> bool {
 
 /// Whether one name matches one name's glob. ASCII on both sides compares bytes in place; anything else compares
 /// characters, so `?` takes one character however many bytes it is.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn name_matches(glob: &str, name: &str) -> bool {
     if glob.is_ascii() && name.is_ascii() {
         return units_match(glob.as_bytes(), name.as_bytes(), b'*', b'?');
@@ -98,7 +117,6 @@ pub(crate) fn name_matches(glob: &str, name: &str) -> bool {
 }
 
 /// The glob match over one name's bytes or characters: `star` is any run of units, `one` any one unit.
-#[cfg(any(target_os = "linux", test))]
 fn units_match<T: Copy + PartialEq>(glob: &[T], name: &[T], star_unit: T, one: T) -> bool {
     let (mut g, mut n) = (0, 0);
     // The last `*` seen, and where in `name` it started to match: on a mismatch it takes one more character.

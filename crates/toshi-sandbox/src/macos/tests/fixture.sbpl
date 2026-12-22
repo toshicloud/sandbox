@@ -42,6 +42,9 @@
 ;; hooks stay refused everywhere (last match wins).
 ;(allow file-write* (require-all (regex (param "TMPDIR_GIT_REGEX")) (require-not (regex (param "TMPDIR_ROOT_GIT_REGEX")))))
 ;(deny file-write* (regex #"/\.git(/.*)?/hooks(/.*)?$") (with message "{{MSG_WRITE_DENIED}}"))
+;(deny file-read* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write-unlink (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_WRITE_DENIED}}"))
 
 ;; Network
 (allow network-outbound (remote ip "*:*"))

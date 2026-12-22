@@ -10,6 +10,10 @@
 ;; TMPDIR_GIT_REGEX, TMPDIR_ROOT_GIT_REGEX, CACHE_ROOT, for proxied networking PROXY_PORT
 ;; and ALLOW_PORT_<n>, with an ssh_agent binding SSH_AGENT_SOCK, the session agent's socket,
 ;; and with a PTY SESSION_TTY, the session's own validated slave PTY path (/dev/ttys<n>).
+;; SESSION_TMP_PARENT is optional: the folder TMPDIR sits in, when the policy hides the
+;; other sessions' temp folders beside it. A policy-only session gets no GIT_DIR,
+;; GIT_COMMON_DIR, HOOKS_DIR or TOSHI_AGENT_HOME, and the renderer turns off the seven
+;; live rules below that hold those paths, HEAD and .git.
 ;; Text placeholders, escaped by the renderer:
 ;; {{LOG_TAG}}, {{MSG_*}}. The deny lists (deny-lists.json) are not
 ;; in this file: the renderer adds them as numbered rules in one pass.
@@ -148,6 +152,12 @@
 ;; hooks stay refused everywhere (last match wins).
 ;(allow file-write* (require-all (regex (param "TMPDIR_GIT_REGEX")) (require-not (regex (param "TMPDIR_ROOT_GIT_REGEX")))))
 ;(deny file-write* (regex #"/\.git(/.*)?/hooks(/.*)?$") (with message "{{MSG_WRITE_DENIED}}"))
+;; Other sessions' temp folders, beside this session's own: hidden and kept from writes,
+;; the ones made later too. The renderer adds these after every allow, and TMPDIR is left
+;; to the rules before rather than allowed again, so no deny inside it is reopened.
+;(deny file-read* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write-unlink (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))
+;(deny file-write* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_WRITE_DENIED}}"))
 
 ;; ── Network (sandbox.network_mode) ─────────────────────────────────────────
 ;; full: direct IP egress; domain rules don't apply. IP plus one unix socket,

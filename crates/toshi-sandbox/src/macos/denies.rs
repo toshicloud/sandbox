@@ -32,6 +32,11 @@ pub(super) fn from_profile(profile: &str, lists: &PolicyRules) -> Result<Templat
     Ok(Template::split(profile, [DATA_DIR], [DATA_DIR]).with_denies(from_shared(lists)?))
 }
 
+/// `template`'s text with the deny lists `lists` in place of its own.
+pub(super) fn with_rules(template: &Template, lists: &PolicyRules) -> Result<Template, String> {
+    Ok(template.with_rules(DATA_DIR, from_shared(lists)?))
+}
+
 /// The deny lists `text` holds, as specs.
 #[cfg(test)]
 pub(crate) fn parse(text: &str) -> Result<Denies, String> {
@@ -44,8 +49,12 @@ fn push(list: &mut Vec<String>, value: String) {
     }
 }
 
-/// The parsed deny lists as specs, or why they can't be: a `toshi_data` path group that is missing or empty.
-fn from_shared(lists: &PolicyRules) -> Result<Denies, String> {
+/// The parsed deny lists as specs, or why they can't be: a `toshi_data` path group that is missing or empty. Lists
+/// that hold no rule at all need no group.
+pub(super) fn from_shared(lists: &PolicyRules) -> Result<Denies, String> {
+    if lists.is_empty() {
+        return Ok(Denies::default());
+    }
     if lists
         .path_groups
         .get("toshi_data")

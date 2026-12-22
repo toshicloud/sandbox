@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use toshi_sandbox::{PolicyRules, PrepareInput, SandboxPolicy};
+use toshi_sandbox::{PolicyMode, PolicyRules, PrepareInput, SandboxPolicy};
 
 const USAGE: &str = "usage: toshi-sandbox probe
        toshi-sandbox run [--rw PATH] [--ro PATH] [--deny-read PATH] [--no-net] -- COMMAND [ARG ...]";
@@ -91,6 +91,7 @@ fn run(mut args: &[OsString]) -> Result<i32, String> {
     let mut policy = SandboxPolicy {
         policy_id: "cli".into(),
         network_mode: "full".into(),
+        policy_preset: "host".into(),
         env: [("HOME".to_string(), home.clone())].into(),
         ..Default::default()
     };
@@ -141,11 +142,12 @@ fn run(mut args: &[OsString]) -> Result<i32, String> {
         policy.writable_roots.push(resolved(&private.0)?);
     }
     let backend = policy.writable_roots[0].clone();
-    let mut rules = PolicyRules::bundled()?.clone();
-    if !policy.read_denies.is_empty() {
-        // An explicit denial must not be reopened by a bundled exception.
-        rules.credential_path_exceptions.clear();
-    }
+    let rules = PolicyRules::bundled()?;
+    // Kept apart from the bundled lists added below, so no bundled exception reopens an explicit denial.
+    policy.operator_read_denies.clone_from(&policy.read_denies);
+    policy
+        .operator_write_denies
+        .clone_from(&policy.write_denies);
     #[cfg(target_os = "linux")]
     {
         policy
@@ -171,11 +173,13 @@ fn run(mut args: &[OsString]) -> Result<i32, String> {
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
-    let sandbox = toshi_sandbox::linux::in_this_binary().with_rules(rules);
+    let sandbox = toshi_sandbox::linux::in_this_binary();
     #[cfg(target_os = "macos")]
     let sandbox =
-        toshi_sandbox::macos::Seatbelt::from_profile(toshi_sandbox::macos::PROFILE, &rules)?;
-    let launch = sandbox.prepare(&request).map_err(|e| e.to_string())?;
+        toshi_sandbox::macos::Seatbelt::from_profile(toshi_sandbox::macos::PROFILE, rules)?;
+    let launch = sandbox
+        .prepare_with_policy(&request, PolicyMode::Host(rules))
+        .map_err(|e| e.to_string())?;
     let (program, prefix) = launch
         .argv_prefix
         .split_first()

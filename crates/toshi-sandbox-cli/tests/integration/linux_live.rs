@@ -16,6 +16,7 @@ use toshi_sandbox::linux::{
     Bwrap, FAILED, HELPER, NOT_FOUND, spawn_parent,
     test_support::{ScratchDir, libc},
 };
+use toshi_sandbox::{PolicyMode, PolicyRules, PrepareInput, PreparedLaunch, Refusal, SandboxError};
 
 use crate::listen;
 
@@ -149,12 +150,20 @@ fn request(s: &Scratch, policy: Value) -> Value {
     })
 }
 
+/// What `Prepare` answers `request` with, in policy-only mode when its preset is `none`: a caller asks for that
+/// mode, since `prepare` alone is always host mode.
+fn answer(request: Value) -> Result<PreparedLaunch, SandboxError> {
+    let request: PrepareInput = serde_json::from_value(request).unwrap();
+    let policy = request.policy.as_ref().expect("a policy");
+    match policy.policy_preset.as_str() {
+        "none" => bwrap().prepare_with_policy(&request, PolicyMode::PolicyOnly),
+        _ => bwrap().prepare(&request),
+    }
+}
+
 /// The argv prefix `Prepare` answers `request` with.
 fn prepare(request: Value) -> Vec<String> {
-    let argv = bwrap()
-        .prepare(&serde_json::from_value(request).unwrap())
-        .expect("prepare")
-        .argv_prefix;
+    let argv = answer(request).expect("prepare").argv_prefix;
     assert_eq!(argv[..3], [BIN, HELPER, "outer"], "{argv:?}");
     assert_eq!(argv.last().map(String::as_str), Some("--"), "{argv:?}");
     argv
@@ -2765,4 +2774,471 @@ fn spoofed_git_pointer_and_commondir_pointing_outside_stay_blocked() {
         s.read("h/p/.git/commondir").as_deref(),
         Some("../../../o/evil-git\n")
     );
+}
+
+// ── The per-call mode, operator denies and session temp folders ─────────────
+
+const DENIED: &str = "Permission denied";
+const MISSING: &str = "No such file or directory";
+const READ_ONLY: &str = "Read-only file system";
+
+fn write_to(prefix: &[String], s: &Scratch, path: &str) -> Output {
+    sh(prefix, s, r#"echo boxed > "$1""#, &[path])
+}
+
+fn cat(prefix: &[String], s: &Scratch, path: &str) -> Output {
+    run(prefix, s, &["/bin/cat", path])
+}
+
+/// One provider serves sessions that alternate: in policy-only mode nothing of the host's is protected but what the
+/// policy names, and in host mode every classic protection holds, whichever ran before.
+#[test]
+fn one_provider_alternates_policy_only_and_host_boxes() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    std::fs::remove_dir(s.path("h/p/.git/hooks")).expect("no hooks yet");
+    let provider = bwrap();
+    let rules = PolicyRules::bundled().expect("the bundled rules");
+    let policy = json!({ "readDenies": ["**/secret"], "writeDenies": ["**/vendor"] });
+    s.write("h/p/secret", "secret\n");
+    let request: PrepareInput = serde_json::from_value(request(&s, policy)).unwrap();
+    let hook = s.path("h/p/.git/hooks/pre-commit");
+    let (ssh, token) = (s.path("h/.ssh/id_test"), s.path("a/token"));
+    for round in 0..2 {
+        let box_in = |mode| {
+            provider
+                .prepare_with_policy(&request, mode)
+                .expect("prepare")
+                .argv_prefix
+        };
+        let open = box_in(PolicyMode::PolicyOnly);
+        assert_eq!(allowed(&cat(&open, &s, &ssh), "reading .ssh"), "ssh key\n");
+        assert_eq!(
+            allowed(&cat(&open, &s, &token), "reading the agent's home"),
+            "agent token\n"
+        );
+        let plant =
+            r#"test ! -e .git/hooks && mkdir .git/hooks && echo x > "$1" && rm -r .git/hooks"#;
+        allowed(&sh(&open, &s, plant, &[&hook]), "making a hooks folder");
+        refused(
+            &cat(&open, &s, &s.path("h/p/secret")),
+            "a policy deny",
+            DENIED,
+        );
+        refused(
+            &write_to(&open, &s, &s.path("h/p/vendor/new")),
+            "a policy write deny",
+            READ_ONLY,
+        );
+        refused(
+            &write_to(&open, &s, &s.path("o/new")),
+            "a write outside the roots",
+            READ_ONLY,
+        );
+
+        let host = box_in(PolicyMode::Host(rules));
+        refused(&cat(&host, &s, &ssh), "reading .ssh in host mode", DENIED);
+        refused(&cat(&host, &s, &token), "reading the agent's home", DENIED);
+        refused(
+            &write_to(&host, &s, &hook),
+            "planting an absent hook",
+            READ_ONLY,
+        );
+        refused(
+            &cat(&host, &s, &s.path("h/p/secret")),
+            "a policy deny",
+            DENIED,
+        );
+        assert!(
+            !std::path::Path::new(&s.path("h/p/.git/hooks")).exists(),
+            "round {round}: no placeholder stays"
+        );
+    }
+}
+
+/// An operator's deny wins over what host mode would open: `.git` stays read-only, and no bundled exception, write
+/// exception, cache or temp exemption reopens one, even when the general lists don't carry it.
+#[test]
+fn an_operator_s_deny_wins_over_every_host_exemption() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    for (file, text) in [
+        ("h/p/.env.example", "KEY=\n"),
+        ("h/p/AGENTS.md", "rules\n"),
+        ("cache/pkg/AGENTS.md", "packaged\n"),
+        ("t/own/repo/.git/config", "[core]\n"),
+        ("h/p/.git/objects/ab/kept", "object\n"),
+    ] {
+        s.write(file, text);
+    }
+    let (config, example) = (s.path("h/p/.git/config"), s.path("h/p/.env.example"));
+    let (agents, object) = (s.path("h/p/AGENTS.md"), s.path("h/p/.git/objects/ab/kept"));
+    let (packaged, nested) = (
+        s.path("cache/pkg/AGENTS.md"),
+        s.path("t/own/repo/.git/config"),
+    );
+    let missing = s.path("cache/AGENTS.md");
+    let boxed = |more: Value| {
+        prepare(request(
+            &s,
+            merged(
+                json!({
+                    "env": { "HOME": s.home(), "TMPDIR": s.path("t/own") },
+                    "cacheRoot": s.path("cache"),
+                    "readDenies": ["**/.env", "**/.env.*"],
+                    "readExceptions": ["**/.env.example"],
+                    "writeDenies": ["**/.git", "**/.git/config", "**/AGENTS.md"],
+                    "writeExceptions": [agents],
+                }),
+                more,
+            ),
+        ))
+    };
+    // The twin: with an unrelated operator deny, each exemption holds.
+    let argv = boxed(json!({
+        "operatorReadDenies": ["**/unrelated"], "operatorWriteDenies": ["**/unrelated"],
+    }));
+    assert_eq!(allowed(&cat(&argv, &s, &example), "the example"), "KEY=\n");
+    assert_eq!(allowed(&cat(&argv, &s, &object), "the object"), "object\n");
+    for path in [&agents, &packaged, &nested, &missing] {
+        allowed(&write_to(&argv, &s, path), path);
+    }
+    let git = s.path("h/p/.git");
+    allowed(&write_to(&argv, &s, &format!("{git}/new")), "a .git entry");
+    std::fs::remove_file(&missing).expect("made in the box");
+
+    for frozen_git in ["**/.git".to_string(), git.clone()] {
+        let argv = boxed(json!({
+            "operatorReadDenies": ["**/.env*", "**/.git/objects/ab/kept"],
+            "operatorWriteDenies": [frozen_git, "**/AGENTS.md", "**/.git/config"],
+        }));
+        refused(&cat(&argv, &s, &example), "the example", DENIED);
+        refused(&cat(&argv, &s, &object), "an inert git file", DENIED);
+        for path in [&config, &format!("{git}/HEAD"), &format!("{git}/other")] {
+            refused(&write_to(&argv, &s, path), path, READ_ONLY);
+        }
+        for path in [&agents, &packaged, &nested, &missing] {
+            let out = write_to(&argv, &s, path);
+            assert!(!out.status.success(), "{path}: {}", shown(&out));
+        }
+    }
+    assert_eq!(s.read("h/p/.git/config").as_deref(), Some("[core]\n"));
+    assert!(s.read("cache/AGENTS.md").is_none(), "no placeholder stays");
+}
+
+/// A managed worktree is open while its siblings stay shut, unless an operator denied the agent's home. Without host
+/// mode there is no carve-out, so the siblings are as readable as any file.
+#[test]
+fn an_operator_s_deny_on_the_agent_s_home_shuts_its_worktrees() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    s.write("a/worktree/r/wt1/file", "mine\n");
+    s.write("a/worktree/r/wt2/file", "sibling\n");
+    let (wt, mine) = (s.path("a/worktree/r/wt1"), s.path("a/worktree/r/wt1/file"));
+    let sibling = s.path("a/worktree/r/wt2/file");
+    let boxed = |more: Value| {
+        let roots = json!({ "writableRoots": [s.backend(), wt] });
+        prepare(request(&s, merged(roots, more)))
+    };
+    let host = boxed(json!({}));
+    assert_eq!(allowed(&cat(&host, &s, &mine), "the worktree"), "mine\n");
+    refused(&cat(&host, &s, &sibling), "a sibling worktree", MISSING);
+    for deny in [s.path("a"), format!("{}/**", s.path("a"))] {
+        for list in ["operatorReadDenies", "operatorWriteDenies"] {
+            let mut policy = json!({});
+            policy[list] = json!([deny]);
+            let shut = boxed(policy);
+            refused(&cat(&shut, &s, &mine), &format!("{list} {deny}"), DENIED);
+        }
+    }
+    let bare = boxed(json!({ "policyPreset": "none" }));
+    assert_eq!(allowed(&cat(&bare, &s, &mine), "the worktree"), "mine\n");
+    assert_eq!(allowed(&cat(&bare, &s, &sibling), "a sibling"), "sibling\n");
+}
+
+/// Under a broad writable root that holds every session's temp folder, a box sees and writes only its own.
+#[test]
+fn a_session_s_temp_folder_is_the_only_one_a_box_reaches() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    s.dir.mkdir("b/s/own");
+    s.dir.mkdir("b/s/sibling/repo/.git");
+    s.write("b/s/sibling/data.txt", "theirs\n");
+    s.write("b/s/sibling/.env", "theirs\n");
+    s.write("b/note", "broad\n");
+    let (parent, own) = (s.path("b/s"), s.path("b/s/own"));
+    let sibling_file = s.path("b/s/sibling/data.txt");
+    let policy = |preset: &str, strict: bool| {
+        json!({
+            "policyPreset": preset,
+            "writableRoots": [s.path("b"), s.backend(), s.path("b/s/sibling")],
+            "env": { "HOME": s.home(), "TMPDIR": own },
+            "sessionTmpParent": parent,
+            "strictReads": strict,
+        })
+    };
+    for (preset, strict) in [
+        ("host", false),
+        ("none", false),
+        ("host", true),
+        ("none", true),
+    ] {
+        let what = |text: &str| format!("{text}, preset {preset}, strict {strict}");
+        let argv = prepare(request(&s, policy(preset, strict)));
+        let file = format!("{own}/file");
+        allowed(&write_to(&argv, &s, &file), &what("writing its own"));
+        assert_eq!(
+            allowed(&cat(&argv, &s, &file), &what("reading its own")),
+            "boxed\n"
+        );
+        allowed(&write_to(&argv, &s, &s.path("b/note")), &what("the root"));
+        refused(&cat(&argv, &s, &sibling_file), &what("a sibling"), MISSING);
+        for path in [
+            &sibling_file,
+            &s.path("b/s/sibling/new"),
+            &s.path("b/s/loose"),
+        ] {
+            let out = write_to(&argv, &s, path);
+            assert!(!out.status.success(), "{}: {}", what(path), shown(&out));
+        }
+        refused(
+            &run(&argv, &s, &["/bin/ls", &parent]),
+            &what("listing them"),
+            DENIED,
+        );
+        for command in [
+            ["/bin/mkdir", &s.path("b/s/future-sibling")],
+            ["/bin/mkdir", &s.path("b/s/sibling")],
+            ["/bin/rmdir", &own],
+        ] {
+            let out = run(&argv, &s, &command);
+            assert!(
+                !out.status.success(),
+                "{}: {}",
+                what(command[1]),
+                shown(&out)
+            );
+        }
+        refused(
+            &run(&argv, &s, &["/bin/chmod", "755", &parent]),
+            &what("opening the parent"),
+            READ_ONLY,
+        );
+        assert_eq!(s.read("b/s/sibling/data.txt").as_deref(), Some("theirs\n"));
+        assert!(
+            std::fs::read_dir(s.path("b/s/sibling/repo/.git"))
+                .expect("the sibling's repository")
+                .next()
+                .is_none(),
+            "{}",
+            what("nothing is made in a sibling")
+        );
+    }
+
+    // A sibling made while a box runs stays out of it too.
+    let argv = prepare(request(&s, policy("host", false)));
+    let late = s.path("b/s/late/data.txt");
+    let wait = r#"echo up > "$1/up"; while ! test -e "$1/go"; do sleep 0.05; done; cat "$2""#;
+    let child = boxed(&argv, &s, &["/bin/sh", "-c", wait, "sh", &own, &late])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the box starts");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while s.read("b/s/own/up").is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    s.write("b/s/late/data.txt", "later\n");
+    s.write("b/s/own/go", "");
+    let out = child.wait_with_output().expect("the box ends");
+    refused(&out, "a sibling made while the box runs", MISSING);
+
+    // A frozen folder over them all shows no sibling, and an operator's read deny there wins outright.
+    for list in ["operatorWriteDenies", "operatorReadDenies"] {
+        let mut over = policy("host", false);
+        over[list] = json!([s.path("b")]);
+        let argv = prepare(request(&s, over));
+        let error = if list == "operatorReadDenies" {
+            DENIED
+        } else {
+            MISSING
+        };
+        refused(&cat(&argv, &s, &sibling_file), list, error);
+        let out = write_to(&argv, &s, &format!("{own}/file"));
+        assert!(!out.status.success(), "{list}: {}", shown(&out));
+    }
+}
+
+/// A deny on a folder above a writable root holds in the root: its files can't be written, or read when the deny is a
+/// read one, while another root stays open.
+#[test]
+fn a_deny_above_a_writable_root_shuts_the_root() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    s.write("w/p/AGENTS.md", "rules\n");
+    s.write("x/locked/sub/AGENTS.md", "rules\n");
+    let (w, wp, sub) = (s.path("w"), s.path("w/p"), s.path("x/locked/sub"));
+    for preset in ["host", "none"] {
+        let boxed = |list: &str, deny: &str| {
+            let mut policy = json!({
+                "policyPreset": preset,
+                "writableRoots": [s.backend(), wp, sub],
+            });
+            if preset == "host" {
+                policy["writeExceptions"] = json!([format!("{wp}/AGENTS.md")]);
+            }
+            policy[list] = json!([deny]);
+            prepare(request(&s, policy))
+        };
+        let twin = boxed("operatorWriteDenies", "**/unrelated");
+        for root in [&wp, &sub] {
+            let file = format!("{root}/AGENTS.md");
+            allowed(&write_to(&twin, &s, &file), &file);
+            allowed(&cat(&twin, &s, &file), &file);
+        }
+        for (deny, root, other) in [
+            (w.clone(), &wp, &sub),
+            (format!("{w}/**"), &wp, &sub),
+            ("**/locked".to_string(), &sub, &wp),
+            ("**/locked/**".to_string(), &sub, &wp),
+        ] {
+            for list in ["operatorWriteDenies", "writeDenies"] {
+                let what = format!("{list} {deny}, preset {preset}");
+                let argv = boxed(list, &deny);
+                for name in ["AGENTS.md", "new"] {
+                    let file = format!("{root}/{name}");
+                    refused(&write_to(&argv, &s, &file), &what, READ_ONLY);
+                }
+                allowed(&cat(&argv, &s, &format!("{root}/AGENTS.md")), &what);
+                allowed(&write_to(&argv, &s, &format!("{other}/AGENTS.md")), &what);
+                allowed(&write_to(&argv, &s, &s.path("h/p/src/main.rs")), &what);
+            }
+            for list in ["operatorReadDenies", "readDenies"] {
+                let what = format!("{list} {deny}, preset {preset}");
+                let argv = boxed(list, &deny);
+                let file = format!("{root}/AGENTS.md");
+                refused(&cat(&argv, &s, &file), &what, DENIED);
+                assert!(!write_to(&argv, &s, &file).status.success(), "{what}");
+                allowed(&cat(&argv, &s, &format!("{other}/AGENTS.md")), &what);
+            }
+        }
+    }
+
+    // A session's own temp folder under one is read-only, and its siblings stay masked.
+    s.dir.mkdir("w/s/own");
+    s.write("w/s/own/kept.txt", "mine\n");
+    s.write("w/s/sibling/data.txt", "theirs\n");
+    let own = s.path("w/s/own");
+    for preset in ["host", "none"] {
+        let argv = prepare(request(
+            &s,
+            json!({
+                "policyPreset": preset,
+                "env": { "HOME": s.home(), "TMPDIR": own },
+                "sessionTmpParent": s.path("w/s"),
+                "operatorWriteDenies": [w],
+            }),
+        ));
+        refused(
+            &write_to(&argv, &s, &format!("{own}/new")),
+            preset,
+            READ_ONLY,
+        );
+        let kept = cat(&argv, &s, &format!("{own}/kept.txt"));
+        assert_eq!(allowed(&kept, preset), "mine\n");
+        let sibling_file = s.path("w/s/sibling/data.txt");
+        refused(&cat(&argv, &s, &sibling_file), preset, MISSING);
+    }
+}
+
+/// A temp parent the plan can't mask is refused before a prefix is made, and one that turned into a link, or whose
+/// TMPDIR leads elsewhere, stops the spawn.
+#[test]
+fn a_session_temp_parent_that_can_t_be_masked_fails_closed() {
+    let s = Scratch::new();
+    s.dir.mkdir("b/s/own");
+    s.dir.mkdir("b/s/sibling");
+    let asked = |preset: &str, parent: &str, tmp: &str| {
+        let policy = json!({
+            "policyPreset": preset,
+            "env": { "HOME": s.home(), "TMPDIR": tmp },
+            "sessionTmpParent": parent,
+        });
+        answer(request(&s, policy))
+    };
+    for preset in ["host", "none"] {
+        for (parent, tmp) in [
+            ("b/s".to_string(), s.path("b/s/own")),
+            ("/var/tmp".to_string(), "/var/tmp/own".to_string()),
+            (s.path("b"), s.path("b/s/own")),
+            (s.path("h/p/src"), s.path("h/p/src/own")),
+            (s.home(), s.path("h/own")),
+        ] {
+            let error = asked(preset, &parent, &tmp).expect_err(&parent);
+            assert_eq!(error.kind, Refusal::InvalidArgument, "{parent}: {error}");
+            assert_eq!(error.field.as_deref(), Some("policy.session_tmp_parent"));
+        }
+    }
+    if !runs("none") {
+        return;
+    }
+    s.link(&s.path("b/s"), "linked");
+    s.link(&s.path("b/s/sibling"), "b/s/redirected");
+    for preset in ["host", "none"] {
+        for (parent, tmp) in [("linked", "linked/own"), ("b/s", "b/s/redirected")] {
+            let argv = asked(preset, &s.path(parent), &s.path(tmp))
+                .expect("a prefix reads no file")
+                .argv_prefix;
+            let out = run(&argv, &s, &["/bin/true"]);
+            assert_eq!(out.status.code(), Some(FAILED), "{parent}: {}", shown(&out));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("can't be isolated"), "{stderr}");
+        }
+    }
+}
+
+/// The command line's own flags are an operator's: `--deny-read` hides a file the bundled lists except, `--ro` holds
+/// on the checkout's `.git`, and an unrelated `--deny-read` leaves the bundled exceptions as they were.
+#[test]
+fn the_cli_keeps_its_flags_over_the_bundled_exceptions() {
+    if !runs("none") {
+        return;
+    }
+    let s = Scratch::new();
+    s.write("h/p/.env.example", "KEY=\n");
+    let (backend, example, git) = (s.backend(), s.path("h/p/.env.example"), s.path("h/p/.git"));
+    let cli = |flags: &[&str], script: &str| {
+        let mut words = vec!["run", "--no-net", "--rw", &backend];
+        words.extend_from_slice(flags);
+        words.extend(["--", "/bin/sh", "-c", script, "sh", &example, &git]);
+        let mut command = Command::new(BIN);
+        command.args(words).env_clear().env("HOME", s.home());
+        command.env("PATH", "/usr/bin:/bin").current_dir(&backend);
+        command.stdin(Stdio::null()).output().expect("the CLI runs")
+    };
+    let read = r#"cat "$1""#;
+    let git_write = r#"echo x > "$2/description""#;
+    let lock = s.path("h/p/vendor/lock");
+    assert_eq!(allowed(&cli(&[], read), "the example"), "KEY=\n");
+    allowed(&cli(&[], git_write), "a .git entry");
+    let unrelated = ["--deny-read", lock.as_str()];
+    assert_eq!(allowed(&cli(&unrelated, read), "the example"), "KEY=\n");
+    refused(&cli(&unrelated, "cat vendor/lock"), "a denied file", DENIED);
+    refused(
+        &cli(&["--deny-read", &example], read),
+        "the example",
+        DENIED,
+    );
+    refused(&cli(&["--ro", &git], git_write), "a frozen .git", READ_ONLY);
+    refused(&cli(&[], "cat .env"), "a bundled credential", DENIED);
 }
