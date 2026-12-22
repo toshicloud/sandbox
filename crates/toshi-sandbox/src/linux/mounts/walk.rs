@@ -7,12 +7,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::excepted;
-use crate::linux::glob::Walked;
+use super::{below, excepted};
+use crate::linux::glob::{Walked, name_matches};
 
-/// What git keeps in a `.git` folder that nothing runs from: the walk doesn't enter one of these inside a `.git`,
-/// since a checkout's object store can hold millions of files. Never `hooks`, `worktrees` or `modules`, whose
-/// hooks are frozen, nor a config.
+/// What git keeps in a `.git` folder that nothing runs from: a search that skips them doesn't enter one of these
+/// inside a `.git`, since a checkout's object store can hold millions of files. Never `hooks`, `worktrees` or
+/// `modules`, whose hooks are frozen, nor a config.
 const GIT_INERT: [&str; 7] = [
     "objects",
     "logs",
@@ -22,6 +22,21 @@ const GIT_INERT: [&str; 7] = [
     "branches",
     "packed-refs",
 ];
+
+/// Whether a `**/` pattern of `specs` names `.git` or a folder git keeps inert in one, so its search has to enter
+/// them.
+pub(super) fn names_git_inert<'a>(specs: impl IntoIterator<Item = &'a String>) -> bool {
+    specs
+        .into_iter()
+        .filter_map(|spec| spec.strip_prefix("**/"))
+        .flat_map(|rest| rest.split('/'))
+        .filter(|name| *name != "**")
+        .any(|name| {
+            std::iter::once(".git")
+                .chain(GIT_INERT)
+                .any(|git| name_matches(name, git))
+        })
+}
 
 /// The environment variables that set a spawn's [`WalkBudget`]: the most entries, and the most milliseconds.
 const MAX_WALK_ENTRIES: &str = "TOSHI_SANDBOX_MAX_WALK_ENTRIES";
@@ -68,7 +83,7 @@ impl WalkBudget {
     }
 }
 
-/// Why a walk stopped before it was done: either way the spawn fails closed and nothing runs.
+/// Why a walk stopped before it was done, or never started: either way the spawn fails closed and nothing runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WalkError {
     /// It went past its [`WalkBudget`] under `root`; `limit` says which.
@@ -80,6 +95,8 @@ pub(crate) enum WalkError {
     },
     /// The control pipe closed: whoever asked for the spawn is gone or cancelled it.
     Aborted,
+    /// The session's temp folder and the parent to mask around it aren't what the plan checked, for this reason.
+    InvalidSessionTmpParent(String),
 }
 
 impl fmt::Display for WalkError {
@@ -99,6 +116,9 @@ impl fmt::Display for WalkError {
                 f,
                 "sandbox mount walk aborted: the control pipe closed before the box started"
             ),
+            WalkError::InvalidSessionTmpParent(why) => {
+                write!(f, "the session's temp folder can't be isolated: {why}")
+            }
         }
     }
 }
@@ -107,6 +127,8 @@ impl fmt::Display for WalkError {
 pub(crate) struct Search<'a> {
     pub patterns: &'a [Walked],
     pub exceptions: &'a [String],
+    /// Whether it stays out of what git keeps inert in a `.git` ([`GIT_INERT`]).
+    pub skip_git_inert: bool,
 }
 
 impl Search<'_> {
@@ -139,11 +161,23 @@ pub(crate) fn walk<const N: usize>(
 }
 
 /// [`walk`] within `budget`: it stops at the entry that goes past the most entries, or past the most time or with
-/// `is_aborted` true at a check every 256 entries. It doesn't enter what git keeps inside a `.git` that nothing
-/// runs from ([`GIT_INERT`]), nor, on Unix, a folder on another file system than its top's.
+/// `is_aborted` true at a check every 256 entries. It doesn't enter, on Unix, a folder on another file system than
+/// its top's.
+#[cfg(test)]
 pub(crate) fn walk_with_budget<const N: usize>(
     searches: &[Search<'_>; N],
     tops: &[(&str, u32)],
+    budget: &WalkBudget,
+    is_aborted: &mut dyn FnMut() -> bool,
+) -> Result<[Vec<String>; N], WalkError> {
+    walk_around(searches, tops, None, budget, is_aborted)
+}
+
+/// [`walk_with_budget`] that doesn't enter `masked` from a top above it: nothing in it reaches the box from there.
+pub(crate) fn walk_around<const N: usize>(
+    searches: &[Search<'_>; N],
+    tops: &[(&str, u32)],
+    masked: Option<&str>,
     budget: &WalkBudget,
     is_aborted: &mut dyn FnMut() -> bool,
 ) -> Result<[Vec<String>; N], WalkError> {
@@ -177,6 +211,7 @@ pub(crate) fn walk_with_budget<const N: usize>(
         if mask & live == 0 {
             continue;
         }
+        let masked = masked.filter(|masked| below(masked, top));
         #[cfg(unix)]
         let root_dev = {
             use std::os::unix::fs::MetadataExt;
@@ -243,6 +278,13 @@ pub(crate) fn walk_with_budget<const N: usize>(
                 }
                 let name = rel.pop().unwrap_or_default();
                 if in_git && GIT_INERT.contains(&name.as_str()) {
+                    for (at, search) in searches.iter().enumerate() {
+                        if search.skip_git_inert {
+                            inside &= !(1 << at);
+                        }
+                    }
+                }
+                if is_folder && masked.is_some_and(|masked| entry.path() == *masked) {
                     continue;
                 }
                 #[cfg(unix)]

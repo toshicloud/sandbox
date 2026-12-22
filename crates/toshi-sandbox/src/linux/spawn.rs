@@ -154,7 +154,7 @@ mod linux {
     use super::folder::{Folder, programs};
     use super::netns::{code, host_addresses, inner_bridge, outer_bridge};
     use crate::linux::argv::{self, Inner, check_bwrap_args_limit};
-    use crate::linux::plan::{Network, Plan};
+    use crate::linux::plan::{Network, Plan, overlaps};
     use crate::linux::spawn_ctrl::{
         CtrlWatcher, clear_child, dies_with_us, dies_with_us_and_inherit_fds, forward_signals,
         prepare_mounts, set_child,
@@ -171,6 +171,14 @@ mod linux {
         let programs = programs(plan)?;
         let (mounts, _placeholders) = prepare_mounts(plan, &ctrl)?;
         let private = Folder::make()?;
+        // The spawn folder is bound over the mask, and would show what it covers again.
+        if let Some((parent, _)) = &mounts.session_tmp_parent
+            && overlaps(parent, &private.0.parent())
+        {
+            return Err(format!(
+                "the session's temp folder can't be isolated: {parent} overlaps the spawn folder"
+            ));
+        }
         private.write(&Inner::of(plan, &mounts, &private.0))?;
         let _bridge = match (&plan.network, &programs.socat) {
             (Network::Proxied { port }, Some(socat)) => {

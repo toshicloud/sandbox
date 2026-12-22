@@ -8,40 +8,63 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::path::Path;
 
+use crate::PolicyMode;
 use crate::PolicyRules;
 use crate::PrepareInput;
 use crate::SandboxError;
 use crate::SandboxPolicy;
 use crate::policy::{self, Denies, Form, MatchMode};
+use crate::resolve_preset;
 use serde::{Deserialize, Serialize};
 
-use crate::linux::glob::is_glob;
+use crate::linux::glob::{covers, is_glob};
 
 /// What the helper sets up for one command, every path absolute and every list in the policy's order, each entry
 /// once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
-    /// Custom exception guards, carried to the helper only for exact write exceptions.
+    /// Whether the built-in host protections apply: `.git` and its hooks, `$HOME/.ssh`, the agent's data folder and
+    /// its worktree carve-out, and the disposable temp and cache folders. Without them only the policy's own
+    /// boundaries hold. A plan that doesn't say has them.
+    #[serde(default = "default_host_mode")]
+    pub host_mode: bool,
+    /// The rules that guard exact write exceptions, carried to the helper only when there are some.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_rules: Option<PolicyRules>,
     /// Read-write binds: the writable roots, then TMPDIR and the cache root when they aren't among them.
     pub roots: Vec<String>,
-    /// The session temp root, only when disjoint from the other roots and protected folders.
+    /// The session temp root, only in host mode and when disjoint from the other roots and protected folders: what
+    /// git keeps in a repository under it is disposable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmpdir: Option<String>,
-    /// The sandbox-private cache root, only when disjoint from the other roots and protected folders.
+    /// The folder that holds this session's temp folder beside other sessions': all of it but `session_tmpdir` is
+    /// masked, whatever the roots grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tmp_parent: Option<String>,
+    /// With `session_tmp_parent`, the session's TMPDIR directly inside it. Unlike `tmpdir` it is set even when a
+    /// root holds both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tmpdir: Option<String>,
+    /// The sandbox-private cache root, only in host mode and when disjoint from the other roots and protected folders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_root: Option<String>,
-    /// Empty, unreadable mounts: `read_denies`, then `$HOME/.ssh` and the agent's data folder.
+    /// Empty, unreadable mounts: `read_denies`, then in host mode `$HOME/.ssh` and the agent's data folder.
     pub hidden: Vec<String>,
+    /// `operator_read_denies`: hidden too, and never reopened by `exceptions`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_hidden: Vec<String>,
     /// What a hidden entry leaves readable: `read_exceptions`.
     pub exceptions: Vec<String>,
-    /// Read-only binds inside a root: `write_denies`, then the hooks folders.
+    /// Read-only binds inside a root: `write_denies`, then in host mode the hooks folders.
     pub frozen: Vec<String>,
+    /// `operator_write_denies`: frozen too, with no `.git`, cache, temp or `write_exceptions` exemption.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_frozen: Vec<String>,
     /// Exact paths a `frozen` instruction-path entry covers that stay writable (`write_exceptions`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_exceptions: Vec<String>,
-    /// The repository's git folders, each bound on itself inside a root, beside every `.git` the walk finds.
+    /// The repository's git folders, each bound on itself inside a root, beside every `.git` the walk finds. Empty
+    /// outside host mode.
     pub git: Vec<String>,
     /// With strict reads, the Landlock read domain.
     pub strict: Option<Strict>,
@@ -50,7 +73,8 @@ pub struct Plan {
     /// The helper as the box runs it: its program, then its leading words.
     pub helper: Vec<String>,
     /// The agent's data folder, the one hidden folder the backend may sit inside (a worktree the agent made), or
-    /// empty when a `read_denies` entry names that folder itself, which then hides the backend too.
+    /// empty when a deny names that folder itself, or an operator's one covers it, which then hides the backend too.
+    /// Empty outside host mode.
     pub agent_home: String,
     /// When a `<agent_home>/**` deny was seen for a non-default `agent_home`, holds the default
     /// `$HOME/.local/share/toshi/agent` path so `mounts.rs` allows the carve-out only if it resolves
@@ -91,29 +115,68 @@ pub enum Network {
     },
 }
 
+fn default_host_mode() -> bool {
+    true
+}
+
+/// The host's own paths, which only host mode protects.
+struct HostPaths {
+    git_dir: String,
+    git_common_dir: String,
+    hooks_dir: String,
+    agent_home: String,
+}
+
+impl HostPaths {
+    fn of(request: &PrepareInput) -> Result<HostPaths, SandboxError> {
+        Ok(HostPaths {
+            git_dir: host_path("git_dir", &request.git_dir)?,
+            git_common_dir: host_path("git_common_dir", &request.git_common_dir)?,
+            hooks_dir: host_path("hooks_dir", &request.hooks_dir)?,
+            agent_home: host_path("agent_home", &request.agent_home)?,
+        })
+    }
+
+    fn all(&self) -> [&String; 4] {
+        [
+            &self.agent_home,
+            &self.git_dir,
+            &self.git_common_dir,
+            &self.hooks_dir,
+        ]
+    }
+}
+
 impl Plan {
-    /// The plan for `policy` and `request`'s paths, the helper being `helper`. A path that isn't absolute and
-    /// clean, a pattern that isn't absolute, `~/` or `**/`, or a network mode it can't carry is the caller's error.
+    /// The plan for `policy` and `request`'s paths, the helper being `helper`, in the mode `policy.policy_preset`
+    /// names, host mode with the bundled rules. A path that isn't absolute and clean, a pattern that isn't absolute,
+    /// `~/` or `**/`, or a network mode it can't carry is the caller's error.
     pub fn of(
         policy: &SandboxPolicy,
         request: &PrepareInput,
         helper: &[String],
     ) -> Result<Plan, SandboxError> {
-        Self::with_rules(policy, request, helper, None)
+        let mode = match resolve_preset(policy, None)? {
+            true => PolicyMode::Host(PolicyRules::bundled().map_err(SandboxError::internal)?),
+            false => PolicyMode::PolicyOnly,
+        };
+        Self::with_policy(policy, request, helper, mode)
     }
 
-    pub(super) fn with_rules(
+    /// [`Plan::of`] in `mode`, which the caller has checked against `policy.policy_preset`.
+    pub(super) fn with_policy(
         policy: &SandboxPolicy,
         request: &PrepareInput,
         helper: &[String],
-        rules: Option<&PolicyRules>,
+        mode: PolicyMode<'_>,
     ) -> Result<Self, SandboxError> {
         let home = env_path(&policy.env, "HOME")?;
         let backend = host_path("backend_root", &request.backend_root)?;
-        let git_dir = host_path("git_dir", &request.git_dir)?;
-        let git_common_dir = host_path("git_common_dir", &request.git_common_dir)?;
-        let hooks_dir = host_path("hooks_dir", &request.hooks_dir)?;
-        let agent_home = host_path("agent_home", &request.agent_home)?;
+        let host = match mode {
+            PolicyMode::Host(rules) => Some((HostPaths::of(request)?, rules)),
+            PolicyMode::PolicyOnly => None,
+        };
+        let protected: Vec<&String> = host.iter().flat_map(|(paths, _)| paths.all()).collect();
 
         let mut roots = Vec::new();
         for root in &policy.writable_roots {
@@ -137,21 +200,24 @@ impl Plan {
                     ),
                 ));
             }
-            if !roots
-                .iter()
-                .chain([&agent_home, &git_dir, &git_common_dir, &hooks_dir])
-                .any(|other| overlaps(&tmp, other))
+            if host.is_some()
+                && !roots
+                    .iter()
+                    .chain(protected.iter().copied())
+                    .any(|other| overlaps(&tmp, other))
             {
                 tmpdir = Some(tmp.clone());
             }
             tmp_env = Some(tmp.clone());
             push(&mut roots, tmp);
         }
+        let session_tmp_parent = session_tmp_parent(policy, tmp_env.as_deref(), &home, &backend)?;
         let mut cache_root = None;
         if !policy.cache_root.is_empty() {
             let cache = folder_of("policy.cache_root", &policy.cache_root, &home)?;
             tmpdir = tmpdir.filter(|tmp| !overlaps(tmp, &cache));
-            let disjoint = cache != "/"
+            let disjoint = host.is_some()
+                && cache != "/"
                 && cache != home
                 && !at_or_under(&home, &cache)
                 && !shared_temp(&cache)
@@ -160,7 +226,7 @@ impl Plan {
                     .iter()
                     .filter(|other| *other != &cache)
                     .chain(tmp_env.iter())
-                    .chain([&agent_home, &git_dir, &git_common_dir, &hooks_dir])
+                    .chain(protected.iter().copied())
                     .any(|other| overlaps(&cache, other));
             if disjoint {
                 cache_root = Some(cache.clone());
@@ -169,38 +235,85 @@ impl Plan {
         }
 
         let mut hidden = specs("policy.read_denies", &policy.read_denies, &home)?;
-        let default_home = join(&home, ".local/share/toshi/agent");
-        let (exact_read, glob_read) = classify_agent_home_denies(&hidden, &agent_home);
-        push(&mut hidden, join(&home, ".ssh"));
-        push(&mut hidden, agent_home.clone());
+        let operator_hidden = specs(
+            "policy.operator_read_denies",
+            &policy.operator_read_denies,
+            &home,
+        )?;
         let exceptions = specs("policy.read_exceptions", &policy.read_exceptions, &home)?;
         let mut frozen = specs("policy.write_denies", &policy.write_denies, &home)?;
-        let (exact_write, glob_write) = classify_agent_home_denies(&frozen, &agent_home);
-        let denied = exact_read || exact_write;
-        let check_default_home = !denied && (glob_read || glob_write) && agent_home != default_home;
-        // `**/.git` as the policy engine resolved it too: a frozen `.git` missing in a non-git root would get a
-        // placeholder file on the host, which every git lookup there then reads as a bogus gitdir.
-        frozen.retain(|spec| spec != GIT && spec != &git_dir && spec != &git_common_dir);
-        for hooks in [
-            join(&git_dir, "hooks"),
-            join(&git_common_dir, "hooks"),
-            hooks_dir.clone(),
-        ] {
-            push(&mut frozen, hooks);
-        }
-        let mut git = Vec::new();
-        push(&mut git, git_dir.clone());
-        push(&mut git, git_common_dir.clone());
-        let write_exceptions = plan_write_exceptions(
-            policy,
-            rules,
+        let operator_frozen = specs(
+            "policy.operator_write_denies",
+            &policy.operator_write_denies,
             &home,
-            &backend,
-            &roots,
-            &frozen,
-            &[&git_dir, &git_common_dir, &hooks_dir],
-            &agent_home,
         )?;
+        let mut git = Vec::new();
+        let mut write_exceptions = Vec::new();
+        let (mut open_home, mut check_home) = (String::new(), String::new());
+        if let Some((paths, rules)) = &host {
+            let HostPaths {
+                git_dir,
+                git_common_dir,
+                hooks_dir,
+                agent_home,
+            } = paths;
+            let default_home = join(&home, ".local/share/toshi/agent");
+            let (exact_read, glob_read) = classify_agent_home_denies(&hidden, agent_home);
+            let (exact_write, glob_write) = classify_agent_home_denies(&frozen, agent_home);
+            let denied = exact_read
+                || exact_write
+                || covers(&operator_hidden, agent_home)
+                || covers(&operator_frozen, agent_home);
+            if !denied {
+                open_home.clone_from(agent_home);
+                if (glob_read || glob_write) && *agent_home != default_home {
+                    check_home = default_home;
+                }
+            }
+            push(&mut hidden, join(&home, ".ssh"));
+            // `**/.git` as the policy engine resolved it too: a frozen `.git` missing in a non-git root would get a
+            // placeholder file on the host, which every git lookup there then reads as a bogus gitdir. An operator's
+            // own deny on one stays.
+            let operator_git = [git_dir, git_common_dir].iter().any(|dir| {
+                operator_frozen.contains(dir) || operator_frozen.contains(&format!("{dir}/**"))
+            });
+            let operator_every_git = operator_frozen.iter().any(|spec| spec == GIT);
+            frozen.retain(|spec| {
+                if spec == GIT {
+                    operator_every_git
+                } else {
+                    (spec != git_dir && spec != git_common_dir)
+                        || operator_every_git
+                        || operator_git
+                }
+            });
+            for hooks in [
+                join(git_dir, "hooks"),
+                join(git_common_dir, "hooks"),
+                hooks_dir.clone(),
+            ] {
+                push(&mut frozen, hooks);
+            }
+            push(&mut git, git_dir.clone());
+            push(&mut git, git_common_dir.clone());
+            write_exceptions = plan_write_exceptions(
+                policy,
+                rules,
+                &home,
+                &backend,
+                &roots,
+                &frozen,
+                &[&hidden, &operator_hidden, &operator_frozen],
+                paths,
+            )?;
+            // After the exceptions: a managed worktree inside this folder may still be granted one.
+            push(&mut hidden, agent_home.clone());
+        } else if !policy.write_exceptions.is_empty() {
+            return Err(SandboxError::invalid_argument(
+                "policy.write_exceptions",
+                "no host rules prove which paths are instruction files without host mode",
+            ));
+        }
 
         let strict = match policy.strict_reads {
             true => {
@@ -231,24 +344,28 @@ impl Plan {
             }
         };
         Ok(Plan {
-            write_rules: rules.filter(|_| !write_exceptions.is_empty()).cloned(),
+            host_mode: host.is_some(),
+            write_rules: host
+                .as_ref()
+                .filter(|_| !write_exceptions.is_empty())
+                .map(|(_, rules)| (*rules).clone()),
             roots,
             tmpdir,
+            session_tmpdir: tmp_env.filter(|_| session_tmp_parent.is_some()),
+            session_tmp_parent,
             cache_root,
             hidden,
+            operator_hidden,
             exceptions,
             frozen,
+            operator_frozen,
             write_exceptions,
             git,
             strict,
             network,
             helper: helper.to_vec(),
-            agent_home: if denied { String::new() } else { agent_home },
-            default_agent_home: if check_default_home {
-                default_home
-            } else {
-                String::new()
-            },
+            agent_home: open_home,
+            default_agent_home: check_home,
             backend,
             home,
         })
@@ -284,7 +401,44 @@ fn classify_agent_home_denies(denies: &[String], agent_home: &str) -> (bool, boo
     (exact, glob)
 }
 
-/// Every `.git` folder: each is bound on itself, writable, so none is ever frozen whole.
+/// `policy.session_tmp_parent`, checked: the folder directly over the session's TMPDIR `tmp`, one whose masking
+/// hides neither HOME nor the backend.
+fn session_tmp_parent(
+    policy: &SandboxPolicy,
+    tmp: Option<&str>,
+    home: &str,
+    backend: &str,
+) -> Result<Option<String>, SandboxError> {
+    let raw = &policy.session_tmp_parent;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let bad = |why: &str| {
+        SandboxError::invalid_argument("policy.session_tmp_parent", format!("{raw:?} {why}"))
+    };
+    let parent = policy::absolute(raw).map_err(|why| bad(&why))?;
+    if parent.contains(['*', '?', '[', '{']) {
+        return Err(bad("is a pattern, not a folder"));
+    }
+    if shared_temp(&parent) {
+        return Err(bad("is, or holds, a temp folder every program writes"));
+    }
+    if at_or_under(home, &parent) {
+        return Err(bad("is, or holds, HOME"));
+    }
+    if overlaps(&parent, backend) {
+        return Err(bad("overlaps the backend's root"));
+    }
+    let Some(tmp) = tmp else {
+        return Err(bad("needs a TMPDIR in policy.env"));
+    };
+    if Path::new(tmp).parent() != Some(Path::new(&parent)) {
+        return Err(bad("isn't the folder TMPDIR is directly in"));
+    }
+    Ok(Some(parent))
+}
+
+/// Every `.git` folder: each is bound on itself, writable, so none is frozen whole but by an operator's deny.
 const GIT: &str = "**/.git";
 
 fn push(list: &mut Vec<String>, value: String) {
@@ -388,28 +542,39 @@ fn path_spec(field: &str, spec: &str, home: &str) -> Result<String, SandboxError
 }
 
 /// Validate and filter `policy.write_exceptions`: exact clean absolute paths only (globs fail closed with
-/// `INVALID_ARGUMENT`), strictly inside `roots`, never matching `protected_paths`, `credential_paths`,
-/// non-instruction `frozen` (operator `Write(...)`) denies, git metadata, or `agent_home` (unless inside a
-/// managed worktree root).
+/// `INVALID_ARGUMENT`, as does any exception under rules that name no instruction path), each kept only when it is
+/// one of the rules' `instruction_paths`, strictly inside `roots`, and matches no `protected_paths`,
+/// `credential_paths`, entry of `denies` (the read denies and both operator lists), non-instruction `frozen` deny,
+/// git metadata, or `agent_home` (unless inside a managed worktree root).
 #[allow(clippy::too_many_arguments)]
 fn plan_write_exceptions(
     policy: &SandboxPolicy,
-    rules: Option<&PolicyRules>,
+    lists: &PolicyRules,
     home: &str,
     backend: &str,
     roots: &[String],
     frozen: &[String],
-    git_paths: &[&str],
-    agent_home: &str,
+    denies: &[&[String]],
+    paths: &HostPaths,
 ) -> Result<Vec<String>, SandboxError> {
     let raw = &policy.write_exceptions;
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    let lists = match rules {
-        Some(lists) => lists,
-        None => PolicyRules::bundled().map_err(SandboxError::internal)?,
-    };
+    if lists.instruction_paths.is_empty() {
+        return Err(SandboxError::invalid_argument(
+            "policy.write_exceptions",
+            "the host rules name no instruction path, so none can be excepted",
+        ));
+    }
+    let agent_home = &paths.agent_home;
+    let git_paths = [&paths.git_dir, &paths.git_common_dir, &paths.hooks_dir];
+    let instructions = Denies::new(
+        &lists.instruction_paths,
+        Path::new(backend),
+        MatchMode::Exact,
+        Some(Path::new(home)),
+    );
     let blocked = {
         let expanded_instructions: Vec<String> = lists
             .instruction_paths
@@ -418,6 +583,7 @@ fn plan_write_exceptions(
             .collect();
         let mut patterns = lists.protected_paths.clone();
         patterns.extend(lists.credential_paths.iter().cloned());
+        patterns.extend(denies.iter().copied().flatten().cloned());
         for spec in frozen {
             if !expanded_instructions.contains(spec) && !patterns.contains(spec) {
                 patterns.push(spec.clone());
@@ -447,7 +613,11 @@ fn plan_write_exceptions(
         {
             continue;
         }
-        if blocked.matches(&Form::of(Path::new(backend), Path::new(&path))) {
+        let form = Form::of(Path::new(backend), Path::new(&path));
+        if !instructions.matches(&form)
+            || blocked.matches(&form)
+            || denies.iter().any(|specs| covers(specs, &path))
+        {
             continue;
         }
         push(&mut out, path);

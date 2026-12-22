@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", test))]
 use crate::linux::mounts::{Mounts, below, in_roots};
 #[cfg(any(target_os = "linux", test))]
-use crate::linux::plan::{Network, Plan};
+use crate::linux::plan::{Network, Plan, at_or_under};
 
 /// The folders the helper looks for its programs in, in order. Never `PATH`: a sandboxed command can write its
 /// roots, and a `bwrap`, `pasta` or `socat` it left there would run outside the box at the next spawn.
@@ -235,9 +235,10 @@ pub(crate) fn pasta_args(pasta: &str, ports: &[u16], (uid, gid): (u32, u32)) -> 
     argv
 }
 
-/// bwrap's words up to its `--`, mounts in the order each must win: the writable roots, each `.git` on itself,
-/// the frozen paths, the hidden ones, the resolver file, then this spawn's own folder and the helper in it; and in
-/// every mode, every capability dropped.
+/// bwrap's words up to its `--`, mounts in the order each must win: the writable roots, the empty folder over every
+/// session's temp folder with this session's own back in it, each `.git` on itself, the frozen paths, the hidden
+/// ones, the resolver file, then this spawn's own folder and the helper in it; and in every mode, every capability
+/// dropped.
 #[cfg(test)]
 pub(crate) fn bwrap_args(
     plan: &Plan,
@@ -407,13 +408,42 @@ fn mounted(
     let mut bind = |flag: &str, from: &str, to: &str| {
         argv.extend([flag.to_string(), from.to_string(), to.to_string()])
     };
+    let session = mounts.session_tmp_parent.as_ref();
     for root in &mounts.roots {
-        bind("--bind", root, root);
+        if session.is_none_or(|(_, own)| root != own) {
+            bind("--bind", root, root);
+        }
     }
+    // Other sessions' temp folders go under an empty tmpfs after every root, since one may hold them, and this
+    // session's own is bound back. A `.git` or frozen folder that holds them all is bound before that, or its bind
+    // would show them again; what is frozen that way stays read-only in the session's own folder too.
+    let holds = |path: &str| session.is_some_and(|(parent, _)| at_or_under(parent, path));
+    let frozen_whole = mounts.frozen.iter().any(|frozen| holds(frozen));
+    if let Some((parent, own)) = session {
+        for git in mounts.git.iter().filter(|git| holds(git)) {
+            bind("--bind", git, git);
+        }
+        for frozen in mounts.frozen.iter().filter(|frozen| holds(frozen)) {
+            bind("--ro-bind", frozen, frozen);
+        }
+        assert!(
+            is_safe_bwrap_dir_target(parent),
+            "refusing unsafe bwrap --tmpfs target: {parent:?}"
+        );
+        argv.extend(["--perms", "700", "--tmpfs", parent].map(str::to_string));
+        let flag = if frozen_whole { "--ro-bind" } else { "--bind" };
+        argv.extend([flag, own, own].map(str::to_string));
+    }
+    let mut bind = |flag: &str, from: &str, to: &str| {
+        argv.extend([flag.to_string(), from.to_string(), to.to_string()])
+    };
     for git in &mounts.git {
-        bind("--bind", git, git);
+        let in_frozen = frozen_whole && session.is_some_and(|(parent, _)| below(git, parent));
+        if !holds(git) && !in_frozen {
+            bind("--bind", git, git);
+        }
     }
-    for frozen in &mounts.frozen {
+    for frozen in mounts.frozen.iter().filter(|frozen| !holds(frozen)) {
         bind("--ro-bind", frozen, frozen);
     }
     // An absent frozen folder gets an empty tmpfs, read-only, so a path inside it reads as missing, not as a file's
@@ -479,7 +509,14 @@ pub(crate) fn is_safe_bwrap_dir_target(path: &str) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn between(ancestor: &str, mounts: &Mounts, private: &Private) -> Vec<String> {
     let mut folders: Vec<String> = Vec::new();
-    for target in mounts.roots.iter().cloned().chain([private.parent()]) {
+    // The session's own temp folder is mounted in its parent's tmpfs, which `seal` closes itself.
+    let session = mounts.session_tmp_parent.as_ref();
+    let roots = (mounts.roots.iter()).filter(|root| session.is_none_or(|(_, own)| *root != own));
+    let targets = roots
+        .chain(session.map(|(parent, _)| parent))
+        .cloned()
+        .chain([private.parent()]);
+    for target in targets {
         let mut at = Path::new(&target).parent();
         while let Some(folder) = at.and_then(Path::to_str) {
             if !below(folder, ancestor) {
@@ -498,11 +535,14 @@ fn between(ancestor: &str, mounts: &Mounts, private: &Private) -> Vec<String> {
     folders
 }
 
-/// After every mount, ephemeral ones too, the agent's home over the backend and each folder on the way down made
-/// `111`, deepest first, then the home read-only: nothing new can be made in it, nor a mode changed back. A remount
-/// reaches no mount below it, so the roots stay writable.
+/// After every mount, ephemeral ones too, the folder of session temp folders, then the agent's home over the backend
+/// and each folder on the way down made `111`, deepest first, then the home read-only: nothing new can be made in
+/// either, nor a mode changed back. A remount reaches no mount below it, so the roots stay writable.
 #[cfg(any(target_os = "linux", test))]
 fn seal(argv: &mut Vec<String>, mounts: &Mounts, private: &Private) {
+    if let Some((parent, _)) = &mounts.session_tmp_parent {
+        argv.extend(["--chmod", "111", parent, "--remount-ro", parent].map(str::to_string));
+    }
     for ancestor in &mounts.ancestor_hidden {
         for folder in between(ancestor, mounts, private).into_iter().rev() {
             argv.extend(["--chmod".to_string(), "111".to_string(), folder]);
