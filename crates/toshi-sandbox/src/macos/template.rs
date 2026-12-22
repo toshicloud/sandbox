@@ -31,6 +31,22 @@ pub(crate) mod anchor {
     pub const CACHE_GIT_FILE: &str = r##"(allow file-write* (require-all (subpath (param "CACHE_ROOT")) (regex #"/\.git$") (vnode-type REGULAR-FILE)))"##;
     pub const TMPDIR_GIT_DIR: &str = r#"(allow file-write* (require-all (regex (param "TMPDIR_GIT_REGEX")) (require-not (regex (param "TMPDIR_ROOT_GIT_REGEX")))))"#;
     pub const TMPDIR_GIT_HOOKS_DENY: &str = r##"(deny file-write* (regex #"/\.git(/.*)?/hooks(/.*)?$") (with message "{{MSG_WRITE_DENIED}}"))"##;
+    /// The host's own protections: live in the template, turned off in a policy-only profile.
+    pub const HOST_BLOCK: [&str; 7] = [
+        r#"(deny file-read* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_READ_DENIED}}"))"#,
+        r#"(deny file-write-unlink (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_READ_DENIED}}"))"#,
+        r#"(deny file-write* (subpath (param "TOSHI_AGENT_HOME")) (with message "{{MSG_PROTECTED}}"))"#,
+        r##"(deny file-write* (require-all (regex #"/HEAD$") (require-not (regex #"/\.git/(logs/.*|refs/.*|worktrees/.*|modules/.*)?HEAD$"))) (with message "{{MSG_WRITE_DENIED}}"))"##,
+        r##"(deny file-write* (regex #"/\.git$") (with message "{{MSG_PROTECTED}}"))"##,
+        r#"(deny file-write-unlink (literal (param "GIT_DIR")) (with message "{{MSG_PROTECTED}}"))"#,
+        r#"(deny file-write-unlink (literal (param "GIT_COMMON_DIR")) (with message "{{MSG_PROTECTED}}"))"#,
+    ];
+    /// Every other session's temp folder, the entries beside TMPDIR in the folder that holds it.
+    pub const SESSION_TMP_PARENT: [&str; 3] = [
+        r#"(deny file-read* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))"#,
+        r#"(deny file-write-unlink (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_READ_DENIED}}"))"#,
+        r#"(deny file-write* (require-all (subpath (param "SESSION_TMP_PARENT")) (require-not (regex (param "TMPDIR_REGEX")))) (with message "{{MSG_WRITE_DENIED}}"))"#,
+    ];
     pub const WORKTREE_READ: &str = r#"(allow file-read* (subpath (param "WORKTREE_ROOT_<n>")))"#;
     pub const WORKTREE_WRITE: &str = r#"(allow file-write* (subpath (param "WORKTREE_ROOT_<n>")))"#;
     /// `full`: live in the template, turned off in every other mode.
@@ -117,6 +133,17 @@ impl Template {
     pub fn with_denies(mut self, denies: Denies) -> Template {
         self.denies = denies;
         self
+    }
+
+    /// This template's text, holding `covered` in its fixed rules for reads and writes alike, and `denies` as its
+    /// deny lists. The template itself is left as it is, so one can serve sessions with different lists.
+    pub(crate) fn with_rules(&self, covered: &str, denies: Denies) -> Template {
+        Template {
+            lines: self.lines.clone(),
+            reads: vec![covered.to_string()],
+            writes: vec![covered.to_string()],
+            denies,
+        }
     }
 
     /// The deny lists' specs, each anchor written as its folder.

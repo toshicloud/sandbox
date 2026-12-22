@@ -14,6 +14,10 @@
 //! carries the template this build ships, `macos-profile.sbpl`; [`Seatbelt::bare`] carries
 //! none. Without a template, or for a request without those paths, `Prepare` returns `Refusal::Unavailable`
 //! rather than render a profile that wouldn't hold.
+//!
+//! [`Seatbelt::prepare_with_policy`] takes the [`PolicyMode`] per call: `Host` renders the host's own protections
+//! from the rules it is given, and `PolicyOnly` renders none of them and needs only the backend's root. A
+//! [`Seatbelt`] never changes between calls, so sessions in either mode can share one.
 
 mod denies;
 pub mod escape;
@@ -22,12 +26,12 @@ mod probe;
 mod render;
 mod template;
 
-use crate::{PolicyRules, PrepareInput, PreparedLaunch, ProbeResult, SandboxError};
+use crate::{PolicyMode, PolicyRules, PrepareInput, PreparedLaunch, ProbeResult, SandboxError};
 pub use denies::PROFILE;
 pub use host::HostPaths;
 pub use render::{
     MSG_DEFAULT_DENIED, MSG_PROTECTED, MSG_READ_DENIED, MSG_WRITE_DENIED, Rendered, SANDBOX_EXEC,
-    render,
+    render, render_with_policy,
 };
 use serde_json::{Value, json};
 pub use template::{Denies, Template};
@@ -89,18 +93,50 @@ impl Seatbelt {
         Ok(Self::bare().with_template(denies::from_profile(profile, rules)?))
     }
 
+    /// Prepares `request` with the deny lists this sandbox was built with, or, when the policy's preset is `none`,
+    /// as [`PolicyMode::PolicyOnly`].
     pub fn prepare(&self, request: &PrepareInput) -> Result<PreparedLaunch, SandboxError> {
         let policy = request.checked_policy()?;
-        let unavailable = |reason: String| SandboxError::unavailable(format!("seatbelt: {reason}"));
-        let template = self
-            .template
-            .as_ref()
-            .ok_or_else(|| unavailable("this build carries no seatbelt profile template".into()))?;
+        if !crate::resolve_preset(policy, None)? {
+            return self.prepare_with_policy(request, PolicyMode::PolicyOnly);
+        }
+        let template = self.template()?;
         let host = HostPaths::of(request).map_err(unavailable)?;
-        let rendered = render(template, policy, &host)?;
-        Ok(PreparedLaunch {
-            argv_prefix: rendered.argv(),
-        })
+        render(template, policy, &host).map(launch)
+    }
+
+    /// Prepares `request` in `mode`, whatever deny lists this sandbox was built with. A policy whose preset names
+    /// the other mode is refused.
+    pub fn prepare_with_policy(
+        &self,
+        request: &PrepareInput,
+        mode: PolicyMode<'_>,
+    ) -> Result<PreparedLaunch, SandboxError> {
+        let policy = request.checked_policy()?;
+        crate::resolve_preset(policy, Some(mode))?;
+        let template = self.template()?;
+        let host = match mode {
+            PolicyMode::PolicyOnly => HostPaths::of_policy_only(request),
+            PolicyMode::Host(_) => HostPaths::of(request),
+        }
+        .map_err(unavailable)?;
+        render_with_policy(template, policy, &host, mode).map(launch)
+    }
+
+    fn template(&self) -> Result<&Template, SandboxError> {
+        self.template
+            .as_ref()
+            .ok_or_else(|| unavailable("this build carries no seatbelt profile template".into()))
+    }
+}
+
+fn unavailable(reason: String) -> SandboxError {
+    SandboxError::unavailable(format!("seatbelt: {reason}"))
+}
+
+fn launch(rendered: Rendered) -> PreparedLaunch {
+    PreparedLaunch {
+        argv_prefix: rendered.argv(),
     }
 }
 

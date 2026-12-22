@@ -142,6 +142,32 @@ fn lists_that_name_no_data_dir_or_a_missing_group_are_refused() {
 }
 
 #[test]
+fn lists_with_no_rule_need_no_data_dir_and_lists_with_one_still_do() {
+    use crate::PolicyRules;
+    use crate::macos::template::Denies;
+
+    assert_eq!(
+        super::from_shared(&PolicyRules::empty()),
+        Ok(Denies::default())
+    );
+    let lists = |groups: &str, credentials: &str| {
+        format!(
+            r#"{{"version": 1, "path_groups": {groups}, "credential_paths": {credentials}, "credential_path_exceptions": [], "strict_read_exceptions": [], "protected_paths": []}}"#
+        )
+    };
+    assert_eq!(parse(&lists("{}", "[]")), Ok(Denies::default()));
+    for groups in ["{}", r#"{"toshi_data": []}"#] {
+        assert_eq!(
+            parse(&lists(groups, r#"["~/.ssh/**"]"#)),
+            Err("path_groups.toshi_data is empty".to_string()),
+            "{groups}"
+        );
+    }
+    let named = lists(r#"{"toshi_data": ["~/x/**"]}"#, r#"["~/.ssh/**"]"#);
+    assert_eq!(parse(&named).map(|denies| denies.reads.len()), Ok(1));
+}
+
+#[test]
 fn a_shipped_list_whose_referenced_group_is_empty_is_refused() {
     let mut document: serde_json::Value =
         serde_json::from_str(crate::DEFAULT_DENY_LISTS).expect("the shipped lists are JSON");

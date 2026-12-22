@@ -68,7 +68,7 @@ pub(super) fn disjoint_cache_root<'a>(
     Some(c)
 }
 
-fn norm_apfs(path: &str) -> String {
+pub(super) fn norm_apfs(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
         return "/".to_string();
@@ -93,7 +93,7 @@ fn norm_apfs(path: &str) -> String {
     s.to_string()
 }
 
-fn at_or_under_apfs(path: &str, folder: &str) -> bool {
+pub(super) fn at_or_under_apfs(path: &str, folder: &str) -> bool {
     let norm_path = norm_apfs(path);
     let norm_folder = norm_apfs(folder);
     if at_or_under(&norm_path, &norm_folder) {
@@ -106,6 +106,6 @@ fn at_or_under_apfs(path: &str, folder: &str) -> bool {
     denies.matches(&Form::of(root, Path::new(path)))
 }
 
-fn overlaps_apfs(a: &str, b: &str) -> bool {
+pub(super) fn overlaps_apfs(a: &str, b: &str) -> bool {
     at_or_under_apfs(a, b) || at_or_under_apfs(b, a)
 }

@@ -7,6 +7,8 @@ use crate::macos::template::{Denies, anchor, named_params};
 use crate::macos::{HostPaths, Rendered, SANDBOX_EXEC, Seatbelt, Template, render};
 use serde_json::{Value, json};
 
+mod modes;
+
 const FIXTURE: &str = include_str!("tests/fixture.sbpl");
 /// What the test template's fixed rules hold.
 const COVERED: [&str; 4] = ["~/.ssh/**", "**/.env", "**/.git", "**/.git/hooks/**"];

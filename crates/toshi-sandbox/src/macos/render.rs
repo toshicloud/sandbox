@@ -4,18 +4,19 @@
 //! their paths render the same profile. Only the messages and the log tag are written into the text, escaped.
 
 mod cache_root;
+mod session_tmp;
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::BuildHasher;
 use std::path::Path;
 
-use crate::SandboxError;
-use crate::SandboxPolicy;
 use crate::policy::{self, Denies as MatchDenies, Form, MatchMode};
+use crate::{PolicyMode, SandboxError, SandboxPolicy};
 
+use crate::macos::denies;
 use crate::macos::escape::{glob_regex, regex_literal, sbpl_text, whole_folder};
 use crate::macos::host::HostPaths;
-use crate::macos::template::{Anchors, Template, anchor, drift, named_params};
+use crate::macos::template::{Anchors, Denies, Template, anchor, drift, named_params};
 
 /// The program a prepared command runs under.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -81,47 +82,155 @@ impl Params {
 /// Bare `.git` pattern: surgical subpaths protect config/hooks/info without locking index/objects/refs.
 const GIT_PATTERN: &str = "**/.git";
 
-/// A profile for `policy` on a host whose resolved paths are `host`.
+/// A profile for `policy` on a host whose resolved paths are `host`, with `template`'s own deny lists, or none of
+/// the host's protections when the policy's preset is `none`.
 pub fn render(
     template: &Template,
     policy: &SandboxPolicy,
     host: &HostPaths,
 ) -> Result<Rendered, SandboxError> {
+    let host_mode = crate::resolve_preset(policy, None)?;
+    render_profile(template, policy, host, host_mode)
+}
+
+/// A profile for `policy` from `template`'s text in `mode`, whatever deny lists `template` carries: `Host`'s rules
+/// replace them, and `PolicyOnly` has none.
+pub fn render_with_policy(
+    template: &Template,
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    mode: PolicyMode<'_>,
+) -> Result<Rendered, SandboxError> {
+    crate::resolve_preset(policy, Some(mode))?;
+    match mode {
+        PolicyMode::PolicyOnly => render_profile(template, policy, host, false),
+        PolicyMode::Host(rules) => {
+            let template = denies::with_rules(template, rules)
+                .map_err(|why| SandboxError::invalid_argument("rules", why))?;
+            render_profile(&template, policy, host, true)
+        }
+    }
+}
+
+/// The folders only a host profile's rules name, each resolved.
+struct HostDirs {
+    git_dir: String,
+    git_common_dir: String,
+    hooks_dir: String,
+    agent_home: String,
+}
+
+impl HostDirs {
+    fn of(host: &HostPaths) -> Result<HostDirs, SandboxError> {
+        Ok(HostDirs {
+            git_dir: host_path("git_dir", &host.git_dir)?,
+            git_common_dir: host_path("git_common_dir", &host.git_common_dir)?,
+            hooks_dir: host_path("hooks_dir", &host.hooks_dir)?,
+            agent_home: host_path("agent_home", &host.agent_home)?,
+        })
+    }
+
+    fn all(&self) -> [&str; 4] {
+        [
+            &self.git_dir,
+            &self.git_common_dir,
+            &self.hooks_dir,
+            &self.agent_home,
+        ]
+    }
+
+    fn is_git_dir(&self, spec: &str) -> bool {
+        spec == self.git_dir || spec == self.git_common_dir
+    }
+}
+
+fn render_profile(
+    template: &Template,
+    policy: &SandboxPolicy,
+    host: &HostPaths,
+    host_mode: bool,
+) -> Result<Rendered, SandboxError> {
     let mut draft = template.draft();
     let mut params = Params::default();
     let home = env_path(&policy.env, "HOME")?;
     params.set("HOME", home.clone());
-    let git_dir = host_path("git_dir", &host.git_dir)?;
-    params.set("GIT_DIR", git_dir.clone());
-    let git_common_dir = host_path("git_common_dir", &host.git_common_dir)?;
-    params.set("GIT_COMMON_DIR", git_common_dir.clone());
-    let hooks_dir = host_path("hooks_dir", &host.hooks_dir)?;
-    params.set("HOOKS_DIR", hooks_dir.clone());
-    let agent_home = host_path("agent_home", &host.agent_home)?;
-    params.set("TOSHI_AGENT_HOME", agent_home.clone());
-    let anchors = Anchors {
-        home: &home,
-        git_dir: &git_dir,
-        git_common_dir: &git_common_dir,
-        hooks_dir: &hooks_dir,
-        agent_home: &agent_home,
+    let mut listed = Denies::default();
+    let (mut covered_reads, mut covered_writes) = (BTreeSet::new(), BTreeSet::new());
+    // `Some` in a host profile alone: everything the host's own protections need hangs off it.
+    let dirs = if host_mode {
+        let dirs = HostDirs::of(host)?;
+        params.set("GIT_DIR", dirs.git_dir.clone());
+        params.set("GIT_COMMON_DIR", dirs.git_common_dir.clone());
+        params.set("HOOKS_DIR", dirs.hooks_dir.clone());
+        params.set("TOSHI_AGENT_HOME", dirs.agent_home.clone());
+        let anchors = Anchors {
+            home: &home,
+            git_dir: &dirs.git_dir,
+            git_common_dir: &dirs.git_common_dir,
+            hooks_dir: &dirs.hooks_dir,
+            agent_home: &dirs.agent_home,
+        };
+        covered_reads = template.covered_reads(&anchors);
+        covered_writes = template.covered_writes(&anchors);
+        listed = template.listed(&anchors);
+        Some(dirs)
+    } else {
+        // A template without one of these is refused: its fixed rules may hold other host paths the renderer
+        // doesn't know, which a policy-only profile must not carry.
+        for clause in anchor::HOST_BLOCK {
+            draft.disable(clause)?;
+        }
+        if !policy.write_exceptions.is_empty() {
+            return Err(SandboxError::invalid_argument(
+                "policy.write_exceptions",
+                "a policy-only profile has no instruction paths to make an exception to",
+            ));
+        }
+        None
     };
-    let (covered_reads, covered_writes) = (
-        template.covered_reads(&anchors),
-        template.covered_writes(&anchors),
+    // The operator's own denies. No exception, carve-out or omission meant for the host's lists applies to one, also
+    // when the policy's other lists or the host's name the same path.
+    let (mut op_reads, mut op_writes) = (Vec::new(), Vec::new());
+    merge(
+        &mut op_reads,
+        specs(
+            "policy.operator_read_denies",
+            &policy.operator_read_denies,
+            &home,
+        )?,
     );
-    let listed = template.listed(&anchors);
+    merge(
+        &mut op_writes,
+        specs(
+            "policy.operator_write_denies",
+            &policy.operator_write_denies,
+            &home,
+        )?,
+    );
     let policy_writes = specs("policy.write_denies", &policy.write_denies, &home)?;
     let has_blanket_git = policy_writes.iter().any(|spec| spec == GIT_PATTERN);
-    let (mut read_denies, mut write_denies) = (Vec::new(), Vec::new());
+    if let Some(dirs) = &dirs
+        && op_writes
+            .iter()
+            .any(|spec| spec.strip_suffix("/**").unwrap_or(spec) == GIT_PATTERN)
+    {
+        // The git folders `**/.git` was resolved to are the operator's too.
+        let resolved = policy_writes.iter().filter(|spec| dirs.is_git_dir(spec));
+        let resolved = resolved.cloned().collect();
+        merge(&mut op_writes, resolved);
+    }
+    let (mut other_reads, mut write_denies) = (Vec::new(), Vec::new());
     merge(
-        &mut read_denies,
+        &mut other_reads,
         specs("policy.read_denies", &policy.read_denies, &home)?,
     );
+    merge(&mut other_reads, listed.reads.clone());
+    other_reads.retain(|spec| !op_reads.contains(spec));
+    let read_denies = [other_reads.as_slice(), op_reads.as_slice()].concat();
     merge(&mut write_denies, policy_writes);
     merge(&mut write_denies, listed.writes.clone());
     merge(&mut write_denies, listed.instruction_writes.clone());
-    merge(&mut read_denies, listed.reads);
+    merge(&mut write_denies, op_writes.clone());
 
     // Reads.
     let mut read_allows_list = Vec::new();
@@ -139,7 +248,7 @@ pub fn render(
         )?;
     }
     let (mut read_folders, mut read_patterns) = (Vec::new(), Vec::new());
-    for spec in &read_denies {
+    for spec in &other_reads {
         if covered_reads.contains(spec) {
             continue;
         }
@@ -164,7 +273,30 @@ pub fn render(
     merge(&mut exceptions, listed.exceptions);
     let excepted: Vec<String> = exceptions.iter().map(|spec| glob_regex(spec)).collect();
     let excepts = params.family("READ_EXCEPT", 0, &excepted);
-    draft.number(anchor::READ_EXCEPT, "READ_EXCEPT", excepts.clone())?;
+    // The operator's read denies come after every exception, so none reopens one.
+    let op_read_base = read_folders.len() + read_patterns.len();
+    let op_read_values: Vec<String> = op_reads
+        .iter()
+        .map(|spec| whole_folder(spec).map_or_else(|| subtree_regex(spec), str::to_string))
+        .collect();
+    let op_read_ids = params.family("READ_DENY", op_read_base, &op_read_values);
+    let op_read_lines: Vec<String> = op_reads
+        .iter()
+        .zip(&op_read_ids)
+        .map(|(spec, n)| {
+            let clause = match whole_folder(spec) {
+                Some(_) => anchor::READ_DENY_SUBPATH,
+                None => anchor::READ_DENY_REGEX,
+            };
+            clause.replace("READ_DENY_<n>", &format!("READ_DENY_{n}"))
+        })
+        .collect();
+    let mut except_lines: Vec<String> = excepts
+        .iter()
+        .map(|n| anchor::READ_EXCEPT.replace("READ_EXCEPT_<n>", &format!("READ_EXCEPT_{n}")))
+        .collect();
+    except_lines.extend(op_read_lines.iter().cloned());
+    draft.replace_commented(anchor::READ_EXCEPT, except_lines)?;
 
     // Writes.
     let roots = policy
@@ -204,7 +336,9 @@ pub fn render(
             ));
         }
         draft.enable(anchor::TMPDIR)?;
-        draft.enable(anchor::TMPDIR_GIT_FILE)?;
+        if dirs.is_some() {
+            draft.enable(anchor::TMPDIR_GIT_FILE)?;
+        }
         params.set("TMPDIR_REGEX", format!("^{}(/|$)", regex_literal(&tmp)));
         Some(tmp)
     } else {
@@ -213,31 +347,37 @@ pub fn render(
     let cache = if policy.cache_root.is_empty() {
         None
     } else {
-        draft.enable(anchor::CACHE_GIT_FILE)?;
         let cache = folder_of("policy.cache_root", &policy.cache_root, &home)?;
-        params.set("CACHE_ROOT", cache.clone());
+        if dirs.is_some() {
+            draft.enable(anchor::CACHE_GIT_FILE)?;
+            params.set("CACHE_ROOT", cache.clone());
+        }
         Some(cache)
     };
-    let disjoint_cache = cache_root::disjoint_cache_root(
-        cache.as_deref(),
-        &cache_root::CacheDisjointInputs {
-            home: &home,
-            backend: &backend,
-            roots: &roots,
-            tmp: tmp.as_deref(),
-            protected: &[&agent_home, &git_dir, &git_common_dir, &hooks_dir],
-            read_denies: &read_denies,
-            write_denies: &write_denies,
-        },
-    );
+    let session_tmp_parent =
+        session_tmp::parent(&policy.session_tmp_parent, tmp.as_deref(), &home, &backend)?;
+    let disjoint_cache = dirs.as_ref().and_then(|dirs| {
+        cache_root::disjoint_cache_root(
+            cache.as_deref(),
+            &cache_root::CacheDisjointInputs {
+                home: &home,
+                backend: &backend,
+                roots: &roots,
+                tmp: tmp.as_deref(),
+                protected: &dirs.all(),
+                read_denies: &read_denies,
+                write_denies: &write_denies,
+            },
+        )
+    });
     // The later .git allow must never reopen a workspace or a protected tree in either direction.
     let mut tmpdir_git_tmp: Option<&str> = None;
-    if let Some(tmp) = tmp.as_deref() {
+    if let (Some(dirs), Some(tmp)) = (&dirs, tmp.as_deref()) {
         let mut protected = roots.iter().chain(cache.iter()).chain([
-            &agent_home,
-            &git_dir,
-            &git_common_dir,
-            &hooks_dir,
+            &dirs.agent_home,
+            &dirs.git_dir,
+            &dirs.git_common_dir,
+            &dirs.hooks_dir,
         ]);
         if !protected.any(|other| overlaps(tmp, other)) {
             draft.enable(anchor::TMPDIR_GIT_DIR)?;
@@ -253,7 +393,9 @@ pub fn render(
             );
         }
     }
-    let git_dirs = [git_dir.as_str(), git_common_dir.as_str()];
+    let git_dirs = dirs.as_ref().map_or(Vec::new(), |dirs| {
+        vec![dirs.git_dir.as_str(), dirs.git_common_dir.as_str()]
+    });
     let (mut write_folders, mut write_patterns) = (Vec::new(), Vec::new());
     let mut cache_exempt_patterns: Vec<bool> = Vec::new();
     let (mut inst_folders, mut prot_folders) = (Vec::new(), Vec::new());
@@ -263,20 +405,23 @@ pub fn render(
     let (mut again_inst_folders, mut again_prot_folders) = (Vec::new(), Vec::new());
     let (mut again_inst_patterns, mut again_prot_patterns) = (Vec::new(), Vec::new());
     for spec in &write_denies {
+        let operator = op_writes.contains(spec);
         let read_denied = read_denies.contains(spec);
-        let instruction_only = !read_denied
+        let instruction_only = !operator
+            && !read_denied
             && listed.instruction_writes.contains(spec)
             && !listed.writes.contains(spec);
         // Strip bare `**/.git` and (when it came alongside `**/.git`, as `policy-engine` resolves it)
         // `git_dir`/`git_common_dir` from blanket write denies unless also read-denied, so normal git
         // index/objects/refs writes stay allowed while explicit standalone `git_dir` denies are kept.
-        if !read_denied
-            && (spec == GIT_PATTERN
-                || (has_blanket_git && (spec == &git_dir || spec == &git_common_dir)))
+        let stripped = dirs
+            .as_ref()
+            .is_some_and(|dirs| spec == GIT_PATTERN || (has_blanket_git && dirs.is_git_dir(spec)));
+        if !operator
+            && ((stripped && !read_denied)
+                || covered_writes.contains(spec)
+                || git_form_covered(spec, &git_dirs, &covered_writes))
         {
-            continue;
-        }
-        if covered_writes.contains(spec) || git_form_covered(spec, &git_dirs, &covered_writes) {
             continue;
         }
         let repeat_tmp = tmpdir_git_tmp.filter(|_| {
@@ -302,7 +447,10 @@ pub fn render(
                     }
                 } else {
                     prot_folders.push(idx);
-                    if read_denied || repeat_tmp.is_some_and(|tmp| at_or_under(folder, tmp)) {
+                    if operator
+                        || read_denied
+                        || repeat_tmp.is_some_and(|tmp| at_or_under(folder, tmp))
+                    {
                         again_prot_folders.push(idx);
                     }
                 }
@@ -310,7 +458,8 @@ pub fn render(
             }
             None => {
                 let idx = write_patterns.len();
-                let cache_exempt = disjoint_cache.is_some()
+                let cache_exempt = !operator
+                    && disjoint_cache.is_some()
                     && !read_denied
                     && spec.starts_with("**/")
                     && !spec.starts_with("**/.git");
@@ -322,47 +471,57 @@ pub fn render(
                     }
                 } else {
                     prot_patterns.push(idx);
-                    if read_denied || repeat_tmp.is_some() {
+                    if operator || read_denied || repeat_tmp.is_some() {
                         again_prot_patterns.push(idx);
                     }
                 }
-                write_patterns.push(glob_regex(spec));
+                write_patterns.push(if operator {
+                    subtree_regex(spec)
+                } else {
+                    glob_regex(spec)
+                });
             }
         }
     }
-    let worktree_roots: Vec<String> = roots
-        .iter()
-        .filter(|root| {
-            is_managed_worktree(root, &agent_home)
-                && !read_folders.iter().any(|folder| at_or_under(root, folder))
-                && !write_folders.iter().any(|folder| at_or_under(root, folder))
-        })
-        .cloned()
-        .collect();
-    let write_exceptions = exact_write_exceptions(
-        &policy.write_exceptions,
-        &home,
-        &roots,
-        &worktree_roots,
-        &[
-            git_dir.as_str(),
-            git_common_dir.as_str(),
-            hooks_dir.as_str(),
-        ],
-        &agent_home,
-        &listed.instruction_writes,
-        &listed.writes,
-        &write_denies,
-        &read_denies,
-    )?;
+    // An operator deny on the data folder, or on a worktree in it, leaves the worktree hidden with the rest.
+    let op_denies = [op_reads.as_slice(), op_writes.as_slice()].concat();
+    let worktree_roots: Vec<String> = match &dirs {
+        Some(dirs) if !covers_apfs(&op_denies, &dirs.agent_home, &home) => roots
+            .iter()
+            .filter(|root| {
+                is_managed_worktree(root, &dirs.agent_home)
+                    && !read_folders.iter().any(|folder| at_or_under(root, folder))
+                    && !write_folders.iter().any(|folder| at_or_under(root, folder))
+                    && !covers_apfs(&op_denies, root, &home)
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let write_exceptions = match &dirs {
+        Some(dirs) => exact_write_exceptions(
+            &policy.write_exceptions,
+            &home,
+            &roots,
+            &worktree_roots,
+            &[&dirs.git_dir, &dirs.git_common_dir, &dirs.hooks_dir],
+            &dirs.agent_home,
+            &listed.instruction_writes,
+            &listed.writes,
+            &op_writes,
+            &write_denies,
+            &read_denies,
+        )?,
+        None => Vec::new(),
+    };
     let write_except_ids = params.family("WRITE_EXCEPT", 0, &write_exceptions);
     let write_except_line =
         |n: usize| format!(r#"(allow file-write* (literal (param "WRITE_EXCEPT_{n}")))"#);
     // A read deny is kept from writes too, after every write allow, so no writable root reopens it. A path a read
     // exception names is left to the rules before: writable inside a writable root, and nowhere else.
-    let mut next = read_folders.len() + read_patterns.len();
+    let mut next = op_read_base + op_reads.len();
     let (mut kept_folders, mut kept_patterns) = (Vec::new(), Vec::new());
-    for spec in &read_denies {
+    for spec in &other_reads {
         if write_denies.contains(spec)
             || covered_writes.contains(spec)
             || git_form_covered(spec, &git_dirs, &covered_writes)
@@ -430,6 +589,18 @@ pub fn render(
     tail_lines.extend(again_regex(&again_prot_patterns));
     tail_lines.extend(kept_from(anchor::WRITE_DENY, &kept_folders)?);
     tail_lines.extend(kept_from(anchor::WRITE_DENY_REGEX, &kept_patterns)?);
+    for (spec, n) in op_reads.iter().zip(&op_read_ids) {
+        let clause = match whole_folder(spec) {
+            Some(_) => anchor::WRITE_DENY,
+            None => anchor::WRITE_DENY_REGEX,
+        };
+        tail_lines.push(unless_excepted(
+            clause,
+            "WRITE_DENY",
+            &format!("READ_DENY_{n}"),
+            &[],
+        )?);
+    }
     draft.append_lines(anchor::WRITE_DENY, tail_lines)?;
     let _write_folder_ids = params.family("WRITE_DENY", 0, &write_folders);
     let _write_pattern_ids = params.family("WRITE_DENY", write_folders.len(), &write_patterns);
@@ -490,6 +661,7 @@ pub fn render(
                 ));
             }
         }
+        wt_lines.extend(op_read_lines.iter().cloned());
         wt_lines.extend(again(anchor::WRITE_DENY, &inst_folders, 0));
         wt_lines.extend(again_regex(&inst_patterns));
         for (&id, path) in write_except_ids.iter().zip(&write_exceptions) {
@@ -501,44 +673,75 @@ pub fn render(
         wt_lines.extend(again_regex(&prot_patterns));
         draft.replace_commented(anchor::WORKTREE_WRITE, wt_lines)?;
     }
-    // A credential path stays put: no rename or unlink of it or of a folder above it, in any writable root, save a
-    // path a read exception names, such as `.env.example` under `**/.env.*`.
-    let pins: Vec<String> = listed
-        .pins
+    // A path hidden from reads stays put: no rename or unlink of it or of a folder above it, in any writable root,
+    // save a path a read exception names, such as `.env.example` under `**/.env.*`. The operator's have no such save.
+    let pin = |spec: &str, pattern: fn(&str) -> String| {
+        whole_folder(spec).map_or_else(
+            || pattern(spec),
+            |folder| format!("^{}(/|$)", regex_literal(folder.trim_end_matches('/'))),
+        )
+    };
+    // The data folder's fixed rules hold it already, and leave a managed worktree inside it to its own rules.
+    let fixed = |spec: &String| {
+        covered_reads.contains(spec)
+            && dirs
+                .as_ref()
+                .is_some_and(|dirs| whole_folder(spec) == Some(&dirs.agent_home))
+    };
+    let mut pins = Vec::new();
+    let pinned_reads = other_reads.iter().filter(|spec| !fixed(spec));
+    merge(
+        &mut pins,
+        listed
+            .pins
+            .iter()
+            .chain(pinned_reads)
+            .filter(|spec| !op_reads.contains(spec))
+            .map(|spec| pin(spec, glob_regex))
+            .collect(),
+    );
+    let op_pins: Vec<String> = op_reads
         .iter()
-        .map(|spec| {
-            whole_folder(spec).map_or_else(
-                || glob_regex(spec),
-                |folder| format!("^{}(/|$)", regex_literal(folder)),
-            )
-        })
+        .map(|spec| pin(spec, subtree_regex))
         .collect();
-    let pinned = params
-        .family("CRED_PIN", 0, &pins)
-        .into_iter()
-        .map(|n| {
-            unless_excepted(
-                anchor::CRED_PIN,
-                "CRED_PIN",
-                &format!("CRED_PIN_{n}"),
-                &excepts,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    draft.append_lines(anchor::CRED_PIN, pinned)?;
-    let targets: Vec<&str> = read_denies
+    let pin_ids = params.family("CRED_PIN", 0, &pins);
+    let op_pin_ids = params.family("CRED_PIN", pins.len(), &op_pins);
+    let pin_lines = |ids: Vec<usize>, excepts: &[usize]| {
+        ids.into_iter()
+            .map(|n| {
+                unless_excepted(
+                    anchor::CRED_PIN,
+                    "CRED_PIN",
+                    &format!("CRED_PIN_{n}"),
+                    excepts,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    draft.append_lines(anchor::CRED_PIN, pin_lines(pin_ids, &excepts)?)?;
+    draft.append_lines(anchor::CRED_PIN, pin_lines(op_pin_ids, &[])?)?;
+    if let Some(parent) = &session_tmp_parent {
+        params.set("SESSION_TMP_PARENT", parent.clone());
+        for clause in anchor::SESSION_TMP_PARENT {
+            draft.append_lines(clause, [clause.to_string()])?;
+        }
+    }
+    let mut targets: Vec<&str> = read_denies
         .iter()
         .chain(&write_denies)
-        .filter_map(|spec| whole_folder(spec))
-        .chain([
-            git_dir.as_str(),
-            git_common_dir.as_str(),
-            hooks_dir.as_str(),
-            agent_home.as_str(),
-            home.as_str(),
-        ])
+        .filter_map(|spec| literal_folder(spec))
         .collect();
-    let guards: Vec<String> = rename_guards(&roots, &targets).into_iter().collect();
+    if let Some(dirs) = &dirs {
+        targets.extend(dirs.all());
+    }
+    if dirs.is_some() || policy.strict_reads {
+        targets.push(&home);
+    }
+    let mut guards = rename_guards(&roots, &targets);
+    if let Some(parent) = &session_tmp_parent {
+        guards.extend(session_tmp::rename_guards(&roots, parent));
+    }
+    let guards: Vec<String> = guards.into_iter().collect();
     // A later rule wins, so the guards go after every write allow, wherever the template puts one.
     draft.number_last(
         anchor::RENAME_GUARD,
@@ -654,6 +857,32 @@ fn rename_guards(roots: &[String], targets: &[&str]) -> BTreeSet<String> {
         }
     }
     guards
+}
+
+/// The folder a rename of which would move what `spec` denies: the one it names whole, or for a rooted pattern the
+/// last folder before its first `*` or `?`. A pattern that starts with `**/` holds wherever a folder goes.
+fn literal_folder(spec: &str) -> Option<&str> {
+    whole_folder(spec).or_else(|| {
+        let literal = &spec[..spec.find(['*', '?'])?];
+        let (folder, _) = literal.rsplit_once('/')?;
+        (!folder.is_empty()).then_some(folder)
+    })
+}
+
+/// An operator pattern's regex: what it names and everything under it, as a whole folder's subpath rule covers.
+fn subtree_regex(spec: &str) -> String {
+    glob_regex(&format!("{}/**", spec.strip_suffix("/**").unwrap_or(spec)))
+}
+
+/// Whether one of `specs` covers `path` as APFS compares names, through its `/private` and data volume aliases too.
+fn covers_apfs(specs: &[String], path: &str, home: &str) -> bool {
+    let root = Path::new("/");
+    MatchDenies::new(specs, root, MatchMode::Apfs, Some(Path::new(home)))
+        .matches(&Form::of(root, Path::new(path)))
+        || specs
+            .iter()
+            .filter_map(|spec| whole_folder(spec))
+            .any(|folder| cache_root::at_or_under_apfs(path, folder))
 }
 
 /// One copy of `clause`, a deny whose filter names `<family>_<n>`, its filter naming `name`. With `excepts`, the
@@ -840,8 +1069,9 @@ fn folder_of(field: &str, spec: &str, home: &str) -> Result<String, SandboxError
 }
 
 /// Validate `policy.write_exceptions` as exact clean absolute paths (rejecting globs and `/`), keeping only
-/// those inside `roots`, matching `instruction_writes` (when present), and never covered by `protected_writes`,
-/// operator `write_denies`, `read_denies`, git metadata, or non-worktree `agent_home`.
+/// those inside `roots`, matching `instruction_writes`, and never covered by `protected_writes`, `operator_writes`,
+/// other `write_denies`, `read_denies`, git metadata, or non-worktree `agent_home`. Without `instruction_writes`
+/// nothing shows that a path is an instruction file, so any exception is refused.
 #[allow(clippy::too_many_arguments)]
 fn exact_write_exceptions(
     raw: &[String],
@@ -852,17 +1082,25 @@ fn exact_write_exceptions(
     agent_home: &str,
     instruction_writes: &[String],
     protected_writes: &[String],
+    operator_writes: &[String],
     all_write_denies: &[String],
     read_denies: &[String],
 ) -> Result<Vec<String>, SandboxError> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
+    if instruction_writes.is_empty() {
+        return Err(SandboxError::invalid_argument(
+            "policy.write_exceptions",
+            "the host rules name no instruction paths, so no exception can be checked against them",
+        ));
+    }
     let root = Path::new(roots.first().map_or("/", String::as_str));
     let home_path = Some(Path::new(home));
-    let instructions = (!instruction_writes.is_empty())
-        .then(|| MatchDenies::new(instruction_writes, root, MatchMode::Exact, home_path));
+    let instructions = MatchDenies::new(instruction_writes, root, MatchMode::Exact, home_path);
     let mut blocked_patterns = protected_writes.to_vec();
+    // Whatever else names it: an operator's own `**/AGENTS.md` is no instruction path an exception reopens.
+    blocked_patterns.extend(operator_writes.iter().cloned());
     blocked_patterns.extend(read_denies.iter().cloned());
     for spec in all_write_denies {
         if !instruction_writes.contains(spec) && !blocked_patterns.contains(spec) {
@@ -893,7 +1131,7 @@ fn exact_write_exceptions(
             continue;
         }
         let form = Form::of(root, Path::new(&path));
-        if instructions.as_ref().is_some_and(|ins| !ins.matches(&form)) || blocked.matches(&form) {
+        if !instructions.matches(&form) || blocked.matches(&form) {
             continue;
         }
         if !out.contains(&path) {

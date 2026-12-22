@@ -3,10 +3,11 @@
 //! refused. Each refusal has a twin the same profile allows, and where a rule's own effect is the point, a twin
 //! without the rule or outside the sandbox that succeeds.
 //!
-//! The template is `live.sbpl`: the real profile's process, sysctl, mach and device rules, every
-//! clause the renderer edits word for word, and the fixed rules these cases cross. Each case works in a folder
-//! tree of its own under the resolved temp folder, since Seatbelt matches the path a call resolves to and macOS's
-//! temp folder sits under the `/var` link. Commands run with a cleared environment and HOME in that tree.
+//! The first seven sections use the template `live.sbpl`: the real profile's process, sysctl, mach and device rules,
+//! every clause the renderer edits word for word, and the fixed rules these cases cross. The later ones use the
+//! profile this build ships. Each case works in a folder tree of its own under the resolved temp folder, since
+//! Seatbelt matches the path a call resolves to and macOS's temp folder sits under the `/var` link. Commands run
+//! with a cleared environment and HOME in that tree.
 
 use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use toshi_sandbox::macos::{SANDBOX_EXEC, Seatbelt, Template};
+use toshi_sandbox::{PolicyMode, PolicyRules};
 
 const TEMPLATE: &str = include_str!("live.sbpl");
 /// What the live template's fixed rules hold.
@@ -635,4 +637,183 @@ fn network_none_refuses_every_connection_and_the_other_modes_only_what_they_name
         "the unnamed port outside the sandbox",
     );
     assert_eq!(other_accepts.load(Ordering::SeqCst), 1);
+}
+
+// ── 8. Policy-only and host sessions on the shipped profile ──────────────────
+
+fn host_rules() -> PolicyMode<'static> {
+    PolicyMode::Host(PolicyRules::bundled().expect("the shipped lists parse"))
+}
+
+/// The argv prefix the shipped profile answers `request` with in `mode`.
+fn prepare_in(seatbelt: &Seatbelt, request: Value, mode: PolicyMode<'_>) -> Vec<String> {
+    let request = serde_json::from_value(request).expect("a Prepare");
+    seatbelt
+        .prepare_with_policy(&request, mode)
+        .expect("prepare")
+        .argv_prefix
+}
+
+const CAT: &str = r#"cat "$1""#;
+const WRITE: &str = r#"echo new > "$1""#;
+const MOVE: &str = r#"mv "$1" "$2""#;
+
+#[test]
+fn one_shipped_seatbelt_opens_host_paths_to_a_policy_only_session_and_hides_them_from_a_host_one() {
+    let s = Scratch::new();
+    s.write("h/.ssh/id_ed25519", "ssh-key");
+    s.write("h/p/.env", "env-secret");
+    s.write("a/state.json", "agent-state");
+    let seatbelt = Seatbelt::new();
+    let policy = json!({ "writableRoots": [s.backend(), s.home(), s.path("a")] });
+    let request = request(&s, policy, json!({}));
+    let hidden = ["h/.ssh/id_ed25519", "h/p/.env", "a/state.json"];
+    let locked = ["h/.ssh/config", "a/new.json", "h/p/.git/hooks/pre-commit"];
+    for _ in 0..2 {
+        let host = prepare_in(&seatbelt, request.clone(), host_rules());
+        for file in hidden {
+            denied(&sh(&host, &s, CAT, &[&s.path(file)]), file);
+        }
+        for file in locked {
+            denied(&sh(&host, &s, WRITE, &[&s.path(file)]), file);
+            assert!(!s.exists(file), "{file}");
+        }
+        let only = prepare_in(&seatbelt, request.clone(), PolicyMode::PolicyOnly);
+        for file in hidden {
+            allowed(&sh(&only, &s, CAT, &[&s.path(file)]), file);
+        }
+        for file in locked {
+            allowed(&sh(&only, &s, WRITE, &[&s.path(file)]), file);
+            std::fs::remove_file(s.path(file)).expect("the new file is removed");
+        }
+        denied(
+            &sh(&only, &s, WRITE, &[&s.path("o/escape.txt")]),
+            "a policy-only write outside every writable root",
+        );
+    }
+}
+
+// ── 9. The operator's own denies ────────────────────────────────────────────
+
+#[test]
+fn an_operator_deny_holds_where_the_host_lists_make_an_exception() {
+    let s = Scratch::new();
+    s.write("h/p/.env.example", "example");
+    let worktree = s.path("a/worktree/project/feature");
+    std::fs::create_dir_all(&worktree).expect("the worktree is made");
+    s.write("a/worktree/project/feature/main.rs", "fn main() {}");
+    let seatbelt = Seatbelt::new();
+    let argv = |operator: Value| {
+        let policy = json!({
+            "writableRoots": [s.backend(), worktree.clone()],
+            "writeDenies": ["**/.git"],
+            "writeExceptions": [s.path("h/p/AGENTS.md")],
+        });
+        let request = request(&s, merged(policy, operator), json!({}));
+        prepare_in(&seatbelt, request, host_rules())
+    };
+    let example = s.path("h/p/.env.example");
+    let index = s.path("h/p/.git/index");
+    let agents = s.path("h/p/AGENTS.md");
+    let source = s.path("a/worktree/project/feature/main.rs");
+    let agent_home = format!("{}/**", s.path("a"));
+    // Each case: the script, its path, and the operator's deny that refuses it.
+    let cases = [
+        (CAT, &example, json!({ "operatorReadDenies": ["**/.env*"] })),
+        (WRITE, &index, json!({ "operatorWriteDenies": ["**/.git"] })),
+        (
+            WRITE,
+            &agents,
+            json!({ "operatorWriteDenies": ["**/AGENTS.md"] }),
+        ),
+        (
+            CAT,
+            &source,
+            json!({ "operatorReadDenies": [agent_home.clone()] }),
+        ),
+        (
+            WRITE,
+            &source,
+            json!({ "operatorWriteDenies": [agent_home] }),
+        ),
+    ];
+    let twin = argv(json!({}));
+    for (script, path, operator) in cases {
+        denied(
+            &sh(&argv(operator), &s, script, &[path]),
+            &format!("{path} under the operator's deny"),
+        );
+        allowed(
+            &sh(&twin, &s, script, &[path]),
+            &format!("{path} without it"),
+        );
+    }
+}
+
+// ── 10. Other sessions' temp folders ────────────────────────────────────────
+
+#[test]
+fn a_session_reaches_only_its_own_temp_folder_under_a_root_that_holds_them_all() {
+    let s = Scratch::new();
+    for folder in ["o/run/sessions/s1", "o/run/sessions/s2"] {
+        std::fs::create_dir_all(s.path(folder)).expect("the sessions' folders are made");
+    }
+    s.write("o/run/sessions/s2/secret", "other-session");
+    let seatbelt = Seatbelt::new();
+    let parent = s.path("o/run/sessions");
+    let secret = s.path("o/run/sessions/s2/secret");
+    let policy = |parent: &str| {
+        json!({
+            "writableRoots": [s.backend(), s.path("o")],
+            "env": { "HOME": s.home(), "TMPDIR": s.path("o/run/sessions/s1") },
+            "sessionTmpParent": parent,
+        })
+    };
+    for mode in [PolicyMode::PolicyOnly, host_rules()] {
+        let argv = prepare_in(&seatbelt, request(&s, policy(&parent), json!({})), mode);
+        let own = sh(
+            &argv,
+            &s,
+            r#"echo own > "$1" && cat "$1" && rm "$1""#,
+            &[&s.path("o/run/sessions/s1/file")],
+        );
+        assert_eq!(allowed(&own, "the session's own TMPDIR"), "own\n");
+        allowed(
+            &sh(&argv, &s, WRITE, &[&s.path("o/run/free.txt")]),
+            "a write beside the sessions' folder",
+        );
+
+        denied(&sh(&argv, &s, CAT, &[&secret]), "another session's file");
+        denied(
+            &run(&argv, &s, &["/bin/ls", &parent]),
+            "listing the sessions",
+        );
+        denied(
+            &sh(&argv, &s, WRITE, &[&secret]),
+            "a write to another session's file",
+        );
+        denied(
+            &run(&argv, &s, &["/bin/rm", "-f", &secret]),
+            "removing another session's file",
+        );
+        for name in ["s3", "s1-evil"] {
+            let folder = s.path(&format!("o/run/sessions/{name}"));
+            denied(&run(&argv, &s, &["/bin/mkdir", &folder]), name);
+            assert!(!s.exists(&format!("o/run/sessions/{name}")), "{name}");
+        }
+        for folder in ["o/run/sessions", "o/run"] {
+            denied(
+                &sh(&argv, &s, MOVE, &[&s.path(folder), &s.path("o/moved")]),
+                &format!("renaming {folder}"),
+            );
+        }
+        assert!(s.exists("o/run/sessions/s2/secret") && !s.exists("o/moved"));
+
+        // Twin: without the parent the broad root opens every session's folder.
+        let open = prepare_in(&seatbelt, request(&s, policy(""), json!({})), mode);
+        assert_eq!(
+            allowed(&sh(&open, &s, CAT, &[&secret]), "the other session's file"),
+            "other-session"
+        );
+    }
 }
