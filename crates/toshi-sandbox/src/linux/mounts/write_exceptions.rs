@@ -273,11 +273,16 @@ fn has_symlink_component(root: &Path, rel: &str) -> bool {
 }
 
 fn expand_home_spec(spec: &str, home: &str) -> String {
-    match spec.strip_prefix('~') {
+    let expanded = match spec.strip_prefix('~') {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
             format!("{}{rest}", home.trim_end_matches('/'))
         }
         _ => spec.to_string(),
+    };
+    if expanded.len() > 1 {
+        expanded.trim_end_matches('/').to_string()
+    } else {
+        expanded
     }
 }
 

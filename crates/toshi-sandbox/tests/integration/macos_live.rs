@@ -823,3 +823,114 @@ fn a_session_reaches_only_its_own_temp_folder_under_a_root_that_holds_them_all()
         );
     }
 }
+
+// ── 11. Custom rules via the public API without policy pre-expansion ────────
+
+#[test]
+fn public_api_enforces_custom_rules_without_policy_pre_expansion_alternating_modes() {
+    let s = Scratch::new();
+    for dir in ["h/custom-vault", "h/p/sub"] {
+        std::fs::create_dir_all(s.path(dir)).expect("test dir is made");
+    }
+    s.write("h/custom-vault/token", "vault-token");
+    s.write("h/p/custom.secret.live", "live-secret");
+    s.write("h/p/custom.secret.example", "example-ok");
+    s.write("h/p/custom.lock", "locked");
+    s.write("h/p/CUSTOM_GUIDE.md", "guide");
+    s.write("h/p/sub/CUSTOM_GUIDE.md", "nested-guide");
+    let custom = PolicyRules::parse(
+        r#"{
+            "version": 1,
+            "path_groups": { "toshi_data": ["~/.local/share/toshi/agent/**"] },
+            "credential_paths": ["~/custom-vault/**", "**/custom.secret.*"],
+            "credential_path_exceptions": ["**/custom.secret.example"],
+            "strict_read_exceptions": [],
+            "protected_paths": ["**/.git", "**/custom.lock", "**/custom.absent"],
+            "instruction_paths": ["**/CUSTOM_GUIDE.md"]
+        }"#,
+    )
+    .expect("custom rules parse");
+    let seatbelt = Seatbelt::new();
+    let legacy = Seatbelt::from_profile(toshi_sandbox::macos::PROFILE, &custom)
+        .expect("legacy from_profile");
+    let req = request(&s, json!({}), json!({}));
+    let vault = s.path("h/custom-vault/token");
+    let live = s.path("h/p/custom.secret.live");
+    let example = s.path("h/p/custom.secret.example");
+    let lock = s.path("h/p/custom.lock");
+    let absent_file = s.path("h/p/custom.absent");
+    let guide = s.path("h/p/CUSTOM_GUIDE.md");
+    let nested_guide = s.path("h/p/sub/CUSTOM_GUIDE.md");
+
+    for _ in 0..2 {
+        for host in [
+            prepare_in(&seatbelt, req.clone(), PolicyMode::Host(&custom)),
+            legacy
+                .prepare(&serde_json::from_value(req.clone()).unwrap())
+                .expect("legacy prepare")
+                .argv_prefix,
+        ] {
+            denied(&sh(&host, &s, CAT, &[&vault]), "rules vault read");
+            denied(&sh(&host, &s, CAT, &[&live]), "rules secret read");
+            assert_eq!(
+                allowed(&sh(&host, &s, CAT, &[&example]), "rules read exception"),
+                "example-ok"
+            );
+            denied(&sh(&host, &s, WRITE, &[&lock]), "rules protected write");
+            denied(
+                &sh(&host, &s, WRITE, &[&absent_file]),
+                "rules absent protected write",
+            );
+            denied(&sh(&host, &s, WRITE, &[&guide]), "rules instruction write");
+        }
+        let open = prepare_in(&seatbelt, req.clone(), PolicyMode::PolicyOnly);
+        assert_eq!(
+            allowed(&sh(&open, &s, CAT, &[&vault]), "PolicyOnly vault read"),
+            "vault-token"
+        );
+        assert_eq!(
+            allowed(&sh(&open, &s, CAT, &[&live]), "PolicyOnly secret read"),
+            "live-secret"
+        );
+        allowed(&sh(&open, &s, WRITE, &[&lock]), "PolicyOnly lock write");
+        allowed(&sh(&open, &s, WRITE, &[&guide]), "PolicyOnly guide write");
+        allowed(
+            &sh(&open, &s, WRITE, &[&absent_file]),
+            "PolicyOnly absent creation",
+        );
+        std::fs::remove_file(&absent_file).expect("cleanup");
+    }
+
+    let grant_argv = prepare_in(
+        &seatbelt,
+        request(&s, json!({ "writeExceptions": [guide] }), json!({})),
+        PolicyMode::Host(&custom),
+    );
+    allowed(&sh(&grant_argv, &s, WRITE, &[&guide]), "granted guide");
+    denied(
+        &sh(&grant_argv, &s, WRITE, &[&nested_guide]),
+        "ungranted nested guide",
+    );
+
+    let op_argv = prepare_in(
+        &seatbelt,
+        request(
+            &s,
+            json!({
+                "writeExceptions": [guide],
+                "operatorReadDenies": ["**/custom.secret.example"],
+                "operatorWriteDenies": ["**/CUSTOM_GUIDE.md"],
+            }),
+            json!({}),
+        ),
+        PolicyMode::Host(&custom),
+    );
+    denied(
+        &sh(&op_argv, &s, CAT, &[&example]),
+        "operator read overrides rules exception",
+    );
+    denied(
+        &sh(&op_argv, &s, WRITE, &[&guide]),
+        "operator write overrides write exception",
+    );
+}
