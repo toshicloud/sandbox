@@ -29,6 +29,29 @@ pub struct PolicyRules {
 }
 
 impl PolicyRules {
+    /// Empty host rules with no bundled credential, protected, or instruction patterns.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            path_groups: BTreeMap::new(),
+            credential_paths: Vec::new(),
+            credential_path_exceptions: Vec::new(),
+            strict_read_exceptions: Vec::new(),
+            protected_paths: Vec::new(),
+            instruction_paths: Vec::new(),
+        }
+    }
+
+    /// Whether every rule list is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.credential_paths.is_empty()
+            && self.credential_path_exceptions.is_empty()
+            && self.strict_read_exceptions.is_empty()
+            && self.protected_paths.is_empty()
+            && self.instruction_paths.is_empty()
+    }
+
     pub fn bundled() -> Result<&'static Self, &'static str> {
         static LISTS: OnceLock<Result<PolicyRules, String>> = OnceLock::new();
         LISTS
@@ -42,7 +65,7 @@ impl PolicyRules {
         if raw.version != 1 {
             return Err(format!("version {} is not 1", raw.version));
         }
-        let lists = Self {
+        Ok(Self {
             credential_paths: expand_checked(&raw, "credential_paths", &raw.credential_paths)?,
             credential_path_exceptions: expand_checked(
                 &raw,
@@ -57,11 +80,7 @@ impl PolicyRules {
             protected_paths: expand_checked(&raw, "protected_paths", &raw.protected_paths)?,
             instruction_paths: expand_checked(&raw, "instruction_paths", &raw.instruction_paths)?,
             path_groups: raw.path_groups,
-        };
-        if lists.credential_paths.is_empty() || lists.protected_paths.is_empty() {
-            return Err("credential_paths and protected_paths must not be empty".into());
-        }
-        Ok(lists)
+        })
     }
 }
 
@@ -93,4 +112,43 @@ fn expand_checked(raw: &RawDenyLists, list: &str, items: &[String]) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_rules_round_trip_and_parse_accepts_explicit_empty_lists() {
+        let empty = PolicyRules::empty();
+        assert!(empty.is_empty());
+        let parsed = PolicyRules::parse(
+            r#"{
+                "version": 1,
+                "path_groups": {},
+                "credential_paths": [],
+                "credential_path_exceptions": [],
+                "strict_read_exceptions": [],
+                "protected_paths": [],
+                "instruction_paths": []
+            }"#,
+        )
+        .expect("explicit empty lists parse");
+        assert_eq!(parsed, empty);
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn parse_still_rejects_bad_version_unknown_or_empty_groups_and_bad_prefixes() {
+        for bad in [
+            "not json",
+            r#"{"version":2,"path_groups":{},"credential_paths":[],"credential_path_exceptions":[],"strict_read_exceptions":[],"protected_paths":[]}"#,
+            r#"{"version":1,"path_groups":{},"credential_paths":["@missing"],"credential_path_exceptions":[],"strict_read_exceptions":[],"protected_paths":[]}"#,
+            r#"{"version":1,"path_groups":{"empty":[]},"credential_paths":["@empty"],"credential_path_exceptions":[],"strict_read_exceptions":[],"protected_paths":[]}"#,
+            r#"{"version":1,"path_groups":{},"credential_paths":["/etc/passwd"],"credential_path_exceptions":[],"strict_read_exceptions":[],"protected_paths":[]}"#,
+            r#"{"version":1,"path_groups":{},"credential_paths":[],"credential_path_exceptions":[],"strict_read_exceptions":[],"protected_paths":["relative/path"]}"#,
+        ] {
+            assert!(PolicyRules::parse(bad).is_err(), "should fail: {bad}");
+        }
+    }
 }

@@ -12,7 +12,7 @@ keywords = ["sandbox", "bubblewrap", "landlock", "seccomp", "seatbelt"]
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE-*"]
 
 [dependencies]
-toshi-sandbox-policy = { path = "../toshi-sandbox-policy", version = "0.2.0" }
+toshi-sandbox-policy = { path = "../toshi-sandbox-policy", version = "0.3.0" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

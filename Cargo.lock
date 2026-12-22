@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "toshi-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "toshi-sandbox-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "toshi-sandbox",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "toshi-sandbox-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sha2",
 ]
